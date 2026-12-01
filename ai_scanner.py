@@ -105,8 +105,11 @@ def extract_clean_json(raw_text: str) -> dict:
     try:
         return json.loads(cleaned)
     except Exception:
-        sanitized = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", cleaned)
-        return json.loads(sanitized)
+        try:
+            sanitized = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", cleaned)
+            return json.loads(sanitized)
+        except Exception:
+            return {}
 
 def fetch_real_perp_market_price(symbol: str) -> float:
     try:
@@ -121,7 +124,7 @@ def fetch_real_perp_market_price(symbol: str) -> float:
         log_event("WARN", "SCANNER_PRICE", f"Price ticker fetch error on {symbol}: {e}")
         return 0.0
 
-def fetch_candles(symbol: str, timeframe="1h", limit=35):
+def fetch_candles(symbol: str, timeframe="1h", limit=100):
     try:
         bridge = bridge_symbol_formats(symbol)
         ohlcv = public_exchange.fetch_ohlcv(bridge["ccxt"], timeframe=timeframe, limit=limit)
@@ -174,24 +177,56 @@ def calculate_ema(prices: list, period: int) -> float:
     return ema
 
 def calculate_adx_regime(candles: list, period=14) -> dict:
-    if len(candles) < period * 2:
-        return {"regime": "RANGING", "adx": 18.0}
+    if len(candles) < period * 2 + 2:
+        return {"regime": "INSUFFICIENT_DATA", "adx": 0.0, "plus_di": 0.0, "minus_di": 0.0}
+
     plus_dm, minus_dm, tr_list = [], [], []
     for i in range(1, len(candles)):
-        h_diff = candles[i]["high"] - candles[i-1]["high"]
-        l_diff = candles[i-1]["low"] - candles[i]["low"]
+        h_diff = candles[i]["high"] - candles[i - 1]["high"]
+        l_diff = candles[i - 1]["low"] - candles[i]["low"]
         plus_dm.append(h_diff if (h_diff > l_diff and h_diff > 0) else 0.0)
         minus_dm.append(l_diff if (l_diff > h_diff and l_diff > 0) else 0.0)
-        tr = max(candles[i]["high"] - candles[i]["low"], abs(candles[i]["high"] - candles[i-1]["close"]), abs(candles[i]["low"] - candles[i-1]["close"]))
+        tr = max(
+            candles[i]["high"] - candles[i]["low"],
+            abs(candles[i]["high"] - candles[i - 1]["close"]),
+            abs(candles[i]["low"] - candles[i - 1]["close"]),
+        )
         tr_list.append(tr)
-    tr14 = sum(tr_list[-period:])
-    if tr14 == 0:
-        return {"regime": "RANGING", "adx": 15.0}
-    plus_di = (sum(plus_dm[-period:]) / tr14) * 100.0
-    minus_di = (sum(minus_dm[-period:]) / tr14) * 100.0
-    denom = plus_di + minus_di
-    dx = (abs(plus_di - minus_di) / denom * 100.0) if denom > 0 else 0.0
-    return {"regime": "TRENDING" if dx >= 25.0 else "RANGING", "adx": round(dx, 1)}
+
+    def _wilder_smooth(values: list, p: int) -> list:
+        smoothed = [sum(values[:p])]
+        for v in values[p:]:
+            smoothed.append(smoothed[-1] - (smoothed[-1] / p) + v)
+        return smoothed
+
+    tr_s = _wilder_smooth(tr_list, period)
+    pdm_s = _wilder_smooth(plus_dm, period)
+    mdm_s = _wilder_smooth(minus_dm, period)
+
+    dx_list = []
+    plus_di, minus_di = 0.0, 0.0
+    for i in range(len(tr_s)):
+        if tr_s[i] <= 0:
+            continue
+        pdi = (pdm_s[i] / tr_s[i]) * 100.0
+        mdi = (mdm_s[i] / tr_s[i]) * 100.0
+        plus_di, minus_di = pdi, mdi
+        denom = pdi + mdi
+        dx_list.append((abs(pdi - mdi) / denom * 100.0) if denom > 0 else 0.0)
+
+    if len(dx_list) < period:
+        adx_val = sum(dx_list) / len(dx_list) if dx_list else 0.0
+    else:
+        adx_val = sum(dx_list[:period]) / period
+        for dx in dx_list[period:]:
+            adx_val = ((adx_val * (period - 1)) + dx) / period
+
+    return {
+        "regime": "TRENDING" if adx_val >= 25.0 else "RANGING",
+        "adx": round(adx_val, 1),
+        "plus_di": round(plus_di, 1),
+        "minus_di": round(minus_di, 1),
+    }
 
 def calculate_deterministic_trade_levels(price: float, atr_1h: float, direction: str, ema21_1h: float, strat_mode: str = "TREND_MOMENTUM", change_24h: float = 0.0, is_scalp: bool = False):
     is_weekend = is_weekend_regime()
@@ -204,10 +239,10 @@ def calculate_deterministic_trade_levels(price: float, atr_1h: float, direction:
         risk_dist = max(raw_risk, price * 0.0090)
         risk_dist = min(risk_dist, price * 0.0120)
 
-        # Positive-Expectancy Fast-Turnover Targets: 30% at +1.1R, 35% at +2.0R, 35% at +3.2R
-        tp1_mult = 1.1
-        tp2_mult = 2.0
-        tp3_mult = 3.2
+        # Positive-Expectancy Fast-Turnover Targets (clears fees + spread cleanly): 30% at +1.4R, 35% at +2.2R, 35% at +3.4R
+        tp1_mult = 1.4
+        tp2_mult = 2.2
+        tp3_mult = 3.4
 
         # If MARKET mode is active (default), use mark price so entry + SL + TP execute immediately
         if SCALP_ENTRY_TYPE == "MARKET":
@@ -250,9 +285,9 @@ def calculate_deterministic_trade_levels(price: float, atr_1h: float, direction:
 
     # Adaptive reward multipliers: Bank 30% at TP1, let 70% run to TP2 & TP3
     if is_sweep:
-        tp1_mult = 1.2
-        tp2_mult = 2.0
-        tp3_mult = 3.0
+        tp1_mult = 1.3
+        tp2_mult = 2.1
+        tp3_mult = 3.2
     else:
         tp1_mult = 1.3
         tp2_mult = 2.2
@@ -313,52 +348,149 @@ def is_tradfi_symbol(symbol: str) -> bool:
     base = bridge_symbol_formats(symbol).get("base", "").upper()
     return base in TRADFI_PERP_BASES
 
-def calculate_objective_quant_score(direction: str, rsi_1h: float, rsi_4h: float, btc_regime: str, vol_m: float, funding_rate: float, change_24h: float, btc_24h_pct: float, book_ratio: float = 1.0, is_tradfi: bool = False) -> float:
-    # Hard Disqualification Gates: Never buy overbought tops / falling knives or short oversold capitulation bottoms
+def calculate_objective_quant_score(
+    direction: str, rsi_1h: float, rsi_4h: float, btc_regime: str, vol_m: float,
+    funding_rate: float, change_24h: float, btc_24h_pct: float, book_ratio: float = 1.0,
+    is_tradfi: bool = False, strat_mode: str = "TREND_MOMENTUM", is_scalp: bool = False,
+    cand_telemetry: dict = None
+) -> float:
+    tel = cand_telemetry or {}
+    cvd_bias = str(tel.get("cvd_bias", "UNAVAILABLE")).upper()
+    rel_vol = float(tel.get("rel_vol", 0.0) or 0.0)
+    chg_5m = float(tel.get("chg_5m_pct", 0.0) or 0.0)
+    chg_15m = float(tel.get("chg_15m_pct", 0.0) or 0.0)
+    spread_pct = float(tel.get("spread_pct", 0.0) or 0.0)
+    atr_1h_pct = float(tel.get("atr_1h_pct", 0.0) or 0.0)
+    curr_p = float(tel.get("p", 0.0) or 0.0)
+    vwap_val = float(tel.get("vwap", 0.0) or 0.0)
+    ema9_val = float(tel.get("ema9", 0.0) or 0.0)
+    failed_bd = bool(tel.get("failed_breakdown", False))
+    failed_bo = bool(tel.get("failed_breakout", False))
+    fast_bull = bool(tel.get("fast_bull_rev", False))
+    fast_bear = bool(tel.get("fast_bear_rev", False))
+    comp_sig = str(tel.get("completed_candle_sig", "NEUTRAL")).upper()
+
+    # Reject wide spread or dead volatility across all modes
+    if spread_pct > (0.10 if is_scalp else 0.15):
+        return 0.10
+    if atr_1h_pct <= 0.0:
+        return 0.10
+
+    # 1. DEDICATED 5m/15m SCALP SCORER
+    if is_scalp or strat_mode == "SCALP":
+        if rel_vol < 0.80 or atr_1h_pct < 0.45:
+            return 0.10
+        if direction == "LONG":
+            if (not is_tradfi and btc_24h_pct < -1.5) or rsi_1h > 68.0 or rsi_1h < 35.0:
+                return 0.10
+            if change_24h >= 12.0 or chg_15m > 1.25 or cvd_bias == "NEGATIVE" or book_ratio < 0.72:
+                return 0.10
+            score = 0.62
+            if cvd_bias == "POSITIVE": score += 0.10
+            if vwap_val > 0 and curr_p >= vwap_val: score += 0.08
+            if ema9_val > 0 and curr_p >= ema9_val: score += 0.05
+            if fast_bull or failed_bd: score += 0.08
+            if rel_vol >= 1.25: score += 0.06
+            if book_ratio >= 1.15: score += 0.06
+            elif book_ratio < 0.92: score -= 0.06
+            if chg_5m > 0.05 and chg_15m <= 0.85: score += 0.04
+            if funding_rate <= 0.015: score += 0.03
+        else:
+            if (not is_tradfi and btc_24h_pct > 1.8) or rsi_1h < 32.0 or rsi_1h > 65.0:
+                return 0.10
+            if change_24h <= -10.0 or chg_15m < -1.25 or cvd_bias == "POSITIVE" or book_ratio > 1.38:
+                return 0.10
+            score = 0.62
+            if cvd_bias == "NEGATIVE": score += 0.10
+            if vwap_val > 0 and curr_p <= vwap_val: score += 0.08
+            if ema9_val > 0 and curr_p <= ema9_val: score += 0.05
+            if fast_bear or failed_bo: score += 0.08
+            if rel_vol >= 1.25: score += 0.06
+            if book_ratio <= 0.88: score += 0.06
+            elif book_ratio > 1.10: score -= 0.06
+            if chg_5m < -0.05 and chg_15m >= -0.85: score += 0.04
+            if funding_rate >= -0.015: score += 0.03
+        return round(max(0.10, min(0.95, score)), 2)
+
+    # 2. SWEEP REVERSION / WEEKEND MEAN-REVERSION SCORER
+    if strat_mode == "SWEEP_REVERSION":
+        if direction == "LONG":
+            if rsi_1h > 58.0 or cvd_bias == "NEGATIVE" or book_ratio < 0.70 or funding_rate >= 0.035:
+                return 0.10
+            if not (failed_bd or fast_bull or "REJECTION" in comp_sig or rsi_1h <= 46.0):
+                return 0.10
+            score = 0.64
+            if failed_bd or fast_bull: score += 0.10
+            if "BULLISH_REJECTION" in comp_sig: score += 0.06
+            if 32.0 <= rsi_1h <= 48.0: score += 0.08
+            if funding_rate <= 0.005: score += 0.05
+            if book_ratio >= 1.10: score += 0.06
+            elif book_ratio < 0.90: score -= 0.05
+            if cvd_bias == "POSITIVE": score += 0.05
+        else:
+            if rsi_1h < 42.0 or cvd_bias == "POSITIVE" or book_ratio > 1.45 or funding_rate <= -0.035:
+                return 0.10
+            if not (failed_bo or fast_bear or "REJECTION" in comp_sig or rsi_1h >= 54.0):
+                return 0.10
+            score = 0.64
+            if failed_bo or fast_bear: score += 0.10
+            if "BEARISH_REJECTION" in comp_sig: score += 0.06
+            if 52.0 <= rsi_1h <= 68.0: score += 0.08
+            if funding_rate >= 0.005: score += 0.05
+            if book_ratio <= 0.90: score += 0.06
+            elif book_ratio > 1.12: score -= 0.05
+            if cvd_bias == "NEGATIVE": score += 0.05
+        if vol_m >= 25.0: score += 0.04
+        return round(max(0.10, min(0.95, score)), 2)
+
+    # 3. TREND MOMENTUM SWING SCORER (Softened book_ratio cliff; extreme wall veto only)
     if direction == "LONG":
         if not is_tradfi and btc_24h_pct < -1.5:
             return 0.10
-        if rsi_1h > 65.0 or rsi_1h < 42.0:
+        if rsi_1h > 67.0 or rsi_1h < 42.0:
             return 0.10
-        if change_24h >= 9.0 or funding_rate >= 0.030 or book_ratio < 0.90:
+        if change_24h >= 12.0 or funding_rate >= 0.030 or book_ratio < 0.68:
             return 0.10
     else:  # SHORT
         if not is_tradfi and btc_24h_pct > 2.2:
             return 0.10
-        if rsi_1h < 41.0 or rsi_1h > 59.0:  # Hard Gate: Never short into oversold bottoms (<41.0)
+        if rsi_1h < 38.0 or rsi_1h > 60.0:
             return 0.10
-        if change_24h <= -8.0 or funding_rate <= -0.035 or book_ratio > 1.15:
+        if change_24h <= -10.0 or funding_rate <= -0.035 or book_ratio > 1.48:
             return 0.10
 
-    score = 0.62
-    
+    score = 0.63
+
     if direction == "LONG":
-        if is_tradfi or btc_24h_pct >= 0.2: score += 0.08
-        if (0.2 <= change_24h <= 6.0) if is_tradfi else (0.2 <= (change_24h - btc_24h_pct) <= 6.0): score += 0.10
-        if 45.0 <= rsi_1h <= 61.0: score += 0.10
-        if 44.0 <= rsi_4h <= 64.0: score += 0.08
-        if funding_rate <= 0.012: score += 0.06
-        if book_ratio >= 1.15: score += 0.08
+        if is_tradfi or btc_24h_pct >= 0.2: score += 0.07
+        if (0.2 <= change_24h <= 7.5) if is_tradfi else (0.2 <= (change_24h - btc_24h_pct) <= 7.5): score += 0.09
+        if 45.0 <= rsi_1h <= 62.0: score += 0.09
+        if 44.0 <= rsi_4h <= 65.0: score += 0.07
+        if funding_rate <= 0.012: score += 0.05
+        if book_ratio >= 1.12: score += 0.07
+        elif book_ratio < 0.88: score -= 0.06
+        if cvd_bias == "POSITIVE": score += 0.05
     else:  # SHORT
-        if is_tradfi or btc_24h_pct <= -0.3: score += 0.10
-        if (-6.5 <= change_24h <= -0.3) if is_tradfi else (-6.5 <= (change_24h - btc_24h_pct) <= -0.3): score += 0.10
-        if 42.0 <= rsi_1h <= 55.0: score += 0.12  # Prime swing rollover zone
-        if 42.0 <= rsi_4h <= 58.0: score += 0.08
-        if -0.025 <= funding_rate <= 0.015: score += 0.06
-        if book_ratio <= 0.85: score += 0.08
+        if is_tradfi or btc_24h_pct <= -0.3: score += 0.08
+        if (-7.5 <= change_24h <= -0.3) if is_tradfi else (-7.5 <= (change_24h - btc_24h_pct) <= -0.3): score += 0.09
+        if 41.0 <= rsi_1h <= 56.0: score += 0.10
+        if 40.0 <= rsi_4h <= 58.0: score += 0.07
+        if -0.025 <= funding_rate <= 0.015: score += 0.05
+        if book_ratio <= 0.88: score += 0.07
+        elif book_ratio > 1.12: score -= 0.06
+        if cvd_bias == "NEGATIVE": score += 0.05
 
-    if vol_m >= 35.0: score += 0.06
-    elif vol_m >= 10.0: score += 0.04
+    if vol_m >= 35.0: score += 0.05
+    elif vol_m >= 10.0: score += 0.03
 
-    # Clamp positive bonuses BEFORE applying any edge exhaustion penalties
     score = min(0.92, score)
 
     if direction == "LONG":
-        if rsi_1h > 63.0: score -= 0.20
-        if change_24h >= 6.5: score -= 0.20
+        if rsi_1h > 64.0: score -= 0.16
+        if change_24h >= 8.5: score -= 0.16
     else:
-        if rsi_1h < 42.0: score -= 0.25  # Heavy penalty for selling into late downward momentum
-        if change_24h <= -6.5: score -= 0.20
+        if rsi_1h < 40.0: score -= 0.18
+        if change_24h <= -8.0: score -= 0.16
 
     return round(max(0.10, min(0.95, score)), 2)
 
@@ -373,7 +505,7 @@ def calculate_dynamic_position_size(quant_score: float, risk_pct: float, balance
     max_slot_notional = bal * slot_margin_fraction * lev
     risk_alloc = (0.0025 if quant_score < 0.78 else (0.0038 if quant_score < 0.85 else 0.0050)) * POSITION_SIZE_MULTIPLIER
     risk_dollars = bal * risk_alloc
-    pos_size = (risk_dollars / (risk_pct / 100.0)) * 2.0 if risk_pct > 0 else max_slot_notional
+    pos_size = (risk_dollars / (risk_pct / 100.0)) if risk_pct > 0 else max_slot_notional
     sized = round(min(pos_size, max_slot_notional), 0)
     return max(6.0, sized) if bal > 0 else sized
 
@@ -393,11 +525,17 @@ def compute_realtime_candle_telemetry(klines_15m: list, klines_5m: list, book_ra
 
     try:
         parsed_15m = []
+        has_taker_delta = True
         for k in klines_15m:
             o, h, l, c, v = float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[5])
-            taker_buy = float(k[9]) if len(k) > 9 else (v * 0.5)
-            taker_sell = max(0.0, v - taker_buy)
-            parsed_15m.append({"o": o, "h": h, "l": l, "c": c, "v": v, "delta": taker_buy - taker_sell})
+            if len(k) > 9:
+                taker_buy = float(k[9])
+                taker_sell = max(0.0, v - taker_buy)
+                delta_val = taker_buy - taker_sell
+            else:
+                has_taker_delta = False
+                delta_val = 0.0
+            parsed_15m.append({"o": o, "h": h, "l": l, "c": c, "v": v, "delta": delta_val})
 
         completed = parsed_15m[:-1]
         live = parsed_15m[-1]
@@ -436,8 +574,11 @@ def compute_realtime_candle_telemetry(klines_15m: list, klines_5m: list, book_ra
         u_wick_pct = round(((c_last["h"] - max(c_last["o"], c_last["c"])) / rng) * 100.0, 1)
         l_wick_pct = round(((min(c_last["o"], c_last["c"]) - c_last["l"]) / rng) * 100.0, 1)
 
-        recent_delta = sum(x["delta"] for x in completed[-3:]) + live["delta"]
-        cvd_bias = "POSITIVE" if recent_delta > 0 else ("NEGATIVE" if recent_delta < 0 else "NEUTRAL")
+        if not has_taker_delta:
+            cvd_bias = "UNAVAILABLE"
+        else:
+            recent_delta = sum(x["delta"] for x in completed[-3:]) + live["delta"]
+            cvd_bias = "POSITIVE" if recent_delta > 0 else ("NEGATIVE" if recent_delta < 0 else "NEUTRAL")
 
         # Failed Breakdown & Failed Breakout Detection
         failed_breakdown = bool(
@@ -541,10 +682,10 @@ async def fetch_microstructure_data_async(session: aiohttp.ClientSession, symbol
     oi_url = f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol_clean}"
     depth_url = f"https://fapi.binance.com/fapi/v1/depth?symbol={symbol_clean}&limit=20"
     ls_ratio_url = f"https://fapi.binance.com/futures/data/topLongShortAccountRatio?symbol={symbol_clean}&period=5m&limit=1"
-    k15m_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=15m&limit=25"
-    k5m_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=5m&limit=6"
-    k1h_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=1h&limit=30"
-    k4h_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=4h&limit=25"
+    k15m_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=15m&limit=40"
+    k5m_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=5m&limit=8"
+    k1h_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=1h&limit=100"
+    k4h_url = f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol_clean}&interval=4h&limit=60"
 
     oi_data, depth_data, ls_data, klines_15m, klines_5m, klines_1h, klines_4h = await asyncio.gather(
         _fetch_json_safe(session, oi_url, {}),
@@ -556,22 +697,40 @@ async def fetch_microstructure_data_async(session: aiohttp.ClientSession, symbol
         _fetch_json_safe(session, k4h_url, []),
     )
 
-    oi_val = float(oi_data.get("openInterest") or 0.0) if isinstance(oi_data, dict) else 0.0
+    has_oi = isinstance(oi_data, dict) and (oi_data.get("openInterest") is not None)
+    oi_val = float(oi_data.get("openInterest") or 0.0) if has_oi else 0.0
+
     book_ratio = 1.0
-    if isinstance(depth_data, dict):
-        bids = sum(float(b[1]) for b in depth_data.get("bids", []))
-        asks = sum(float(a[1]) for a in depth_data.get("asks", []))
+    depth_spread_pct = None
+    has_depth = isinstance(depth_data, dict) and bool(depth_data.get("bids")) and bool(depth_data.get("asks"))
+    if has_depth:
+        bids_list = depth_data.get("bids", [])
+        asks_list = depth_data.get("asks", [])
+        bids = sum(float(b[0]) * float(b[1]) for b in bids_list if len(b) >= 2)
+        asks = sum(float(a[0]) * float(a[1]) for a in asks_list if len(a) >= 2)
         if asks > 0:
             book_ratio = round(bids / asks, 2)
+        try:
+            best_bid = float(bids_list[0][0])
+            best_ask = float(asks_list[0][0])
+            mid_px = (best_bid + best_ask) / 2.0
+            if mid_px > 0 and best_ask >= best_bid:
+                depth_spread_pct = round(((best_ask - best_bid) / mid_px) * 100.0, 4)
+        except Exception:
+            pass
 
     whale_ls_ratio = 1.0
-    if isinstance(ls_data, list) and ls_data:
+    has_ls = isinstance(ls_data, list) and len(ls_data) > 0 and (ls_data[0].get("longShortRatio") is not None)
+    if has_ls:
         whale_ls_ratio = round(float(ls_data[0].get("longShortRatio") or 1.0), 2)
 
-    rsi_1h = 50.0
+    rsi_1h = 0.0
     ema21_1h = 0.0
+    atr_1h_val = 0.0
     atr_1h_pct = 0.0
-    if isinstance(klines_1h, list) and len(klines_1h) >= 22:
+    adx_1h = 0.0
+    has_1h = isinstance(klines_1h, list) and len(klines_1h) >= 35
+    if has_1h:
         completed_1h = [
             {"open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4]), "vol": float(k[5])}
             for k in klines_1h[:-1]
@@ -580,27 +739,37 @@ async def fetch_microstructure_data_async(session: aiohttp.ClientSession, symbol
         rsi_1h = calculate_rsi(closes_1h)
         ema21_1h = round(calculate_ema(closes_1h, 21), 6)
         atr_1h_val = calculate_atr(completed_1h, 14)
+        adx_1h = float(calculate_adx_regime(completed_1h, 14).get("adx") or 0.0)
         if closes_1h[-1] > 0 and atr_1h_val > 0:
             atr_1h_pct = round((atr_1h_val / closes_1h[-1]) * 100.0, 2)
 
-    rsi_4h = 50.0
+    rsi_4h = 0.0
     chg_4h_pct = 0.0
-    if isinstance(klines_4h, list) and len(klines_4h) >= 16:
+    has_4h = isinstance(klines_4h, list) and len(klines_4h) >= 20
+    if has_4h:
         closes_4h = [float(k[4]) for k in klines_4h[:-1]]
         rsi_4h = calculate_rsi(closes_4h)
         if len(closes_4h) >= 2 and closes_4h[-2] > 0:
             chg_4h_pct = round(((closes_4h[-1] - closes_4h[-2]) / closes_4h[-2]) * 100.0, 2)
 
+    has_15m = isinstance(klines_15m, list) and len(klines_15m) >= 15
     candle_tel = compute_realtime_candle_telemetry(klines_15m or [], klines_5m or [], book_ratio=book_ratio)
     out = {
         "oi": oi_val,
+        "has_oi": has_oi,
         "book_ratio": book_ratio,
+        "has_depth": has_depth,
+        "depth_spread_pct": depth_spread_pct,
         "whale_ls_ratio": whale_ls_ratio,
+        "has_ls": has_ls,
         "rsi_1h": rsi_1h,
         "rsi_4h": rsi_4h,
         "ema21_1h": ema21_1h,
+        "atr_1h_val": atr_1h_val,
         "atr_1h_pct": atr_1h_pct,
+        "adx_1h": adx_1h,
         "chg_4h_pct": chg_4h_pct,
+        "has_real_candles": bool(has_1h and has_4h and has_15m and atr_1h_val > 0 and ema21_1h > 0),
     }
     out.update(candle_tel)
     return out
@@ -760,8 +929,19 @@ async def fetch_full_market_universe_tickers() -> list:
             "lo": low_24h
         })
 
-    market_universe.sort(key=lambda x: x["v_m"], reverse=True)
+    # Composite rank: liquid pairs + intraday activity so trending mid-caps ($10M+) surface alongside BTC/ETH
+    for item in market_universe:
+        item["_rank"] = (min(item["v_m"], 400.0) * 0.12) + (abs(item["c"]) * 5.0)
+    market_universe.sort(key=lambda x: x["_rank"], reverse=True)
+
     top_candidates = market_universe[:35]
+    top_syms = {c["symbol"] if "symbol" in c else c["s"] for c in top_candidates}
+    for anchor in ("BTC/USDT:USDT", "ETH/USDT:USDT"):
+        if anchor not in top_syms:
+            match_anchor = next((m for m in market_universe if m["s"] == anchor), None)
+            if match_anchor:
+                top_candidates.insert(0, match_anchor)
+                top_candidates = top_candidates[:35]
 
     async with aiohttp.ClientSession() as session:
         tasks = [
@@ -770,21 +950,30 @@ async def fetch_full_market_universe_tickers() -> list:
         ]
         micro_results = await asyncio.gather(*tasks)
 
+    verified_candidates = []
     for cand, res in zip(top_candidates, micro_results):
+        cand.pop("_rank", None)
+        if not res.get("has_real_candles"):
+            continue
         oi_contracts = res.get("oi", 0.0)
         cand["book_ratio"] = res.get("book_ratio", 1.0)
+        cand["has_depth"] = bool(res.get("has_depth", False))
+        if res.get("depth_spread_pct") is not None:
+            cand["spread_pct"] = float(res["depth_spread_pct"])
         cand["whale_ls_ratio"] = res.get("whale_ls_ratio", 1.0)
-        if oi_contracts > 0:
-            cand["oi_m"] = round((oi_contracts * cand["p"]) / 1_000_000.0, 1)
-        else:
-            cand["oi_m"] = round(cand["v_m"] * 0.15, 1)
-        cand["rsi_1h"] = res.get("rsi_1h", 50.0)
-        cand["rsi_4h"] = res.get("rsi_4h", 50.0)
-        ema21_1h = float(res.get("ema21_1h") or 0.0)
+        cand["has_ls"] = bool(res.get("has_ls", False))
+        cand["has_oi"] = bool(res.get("has_oi", False))
+        cand["oi_m"] = round((oi_contracts * cand["p"]) / 1_000_000.0, 1) if (res.get("has_oi") and oi_contracts > 0) else 0.0
+        cand["rsi_1h"] = res["rsi_1h"]
+        cand["rsi_4h"] = res["rsi_4h"]
+        ema21_1h = float(res["ema21_1h"])
         cand["ema21_1h"] = ema21_1h
         cand["ema21_dist_pct"] = round(((cand["p"] - ema21_1h) / ema21_1h) * 100.0, 2) if ema21_1h > 0 else 0.0
-        cand["atr_1h_pct"] = res.get("atr_1h_pct", 0.0)
+        cand["atr_1h_val"] = res["atr_1h_val"]
+        cand["atr_1h_pct"] = res["atr_1h_pct"]
+        cand["adx_1h"] = res.get("adx_1h", 0.0)
         cand["chg_4h_pct"] = res.get("chg_4h_pct", 0.0)
+        cand["has_real_candles"] = True
         cand["asset_class"] = "TRADFI" if is_tradfi_symbol(cand["s"]) else "CRYPTO"
         for k_tel in (
             "vwap", "ema9", "ema20", "ema50", "chg_5m_pct", "chg_15m_pct", "chg_1h_pct",
@@ -794,8 +983,9 @@ async def fetch_full_market_universe_tickers() -> list:
         ):
             if k_tel in res:
                 cand[k_tel] = res[k_tel]
+        verified_candidates.append(cand)
 
-    return market_universe
+    return verified_candidates
 
 ANTI_FAKE_SYSTEM_PROMPT = (
     "You are a strict quantitative trading analyst. Base EVERY statement solely on exact numeric values and flags "
@@ -813,7 +1003,7 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
     swing_fields = (
         "s", "asset_class", "p", "mark_price", "spread_pct", "c",
         "chg_15m_pct", "chg_1h_pct", "chg_4h_pct", "rsi_1h", "rsi_4h",
-        "ema21_1h", "ema21_dist_pct", "atr_1h_pct", "v_m", "fr", "oi_m",
+        "ema21_1h", "ema21_dist_pct", "atr_1h_pct", "adx_1h", "rel_vol", "v_m", "fr", "oi_m",
         "book_ratio", "whale_ls_ratio", "cvd_bias", "completed_candle_sig",
         "live_candle_sig", "failed_breakdown", "failed_breakout", "hi", "lo"
     )
@@ -822,35 +1012,34 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
         for m in market_universe[:25]
     ]
 
-    adx_val = float(btc_regime.get("adx") or 18.0)
+    adx_val = float(btc_regime.get("adx") or 0.0)
     regime_str = btc_regime.get("regime", "RANGING")
 
-    cap_total = capital_info.get("total", 10000.0) if capital_info else 10000.0
-    cap_free = capital_info.get("free", 8000.0) if capital_info else 8000.0
+    cap_total = capital_info.get("total", 0.0) if capital_info else 0.0
+    cap_free = capital_info.get("free", 0.0) if capital_info else 0.0
     cap_mode = capital_info.get("mode", TRADING_MODE) if capital_info else TRADING_MODE
 
     weekend_clause = ""
     if is_weekend_regime():
         weekend_clause = """
         [WEEKEND REGIME ACTIVE: CME CLOSED & LOW INSTITUTIONAL VOLUME]
-        - Strictly ban TREND_MOMENTUM breakouts unless backed by strong 1H/4H alignment and positive CVD.
-        - Prioritize SWEEP_REVERSION only at clear range extremes, or HOLD.
+        - Prioritize SWEEP_REVERSION setups at clear range extremes (`failed_breakdown`/`failed_breakout` or rejection wicks), or TREND_MOMENTUM ONLY when `adx_1h >= 25` and `cvd_bias` confirms.
         """
 
     macro_alert = ""
     if btc_24h_pct <= -0.8:
-        macro_alert = f"""
-        [BEARISH 24H MACRO CONTEXT: BTC 24H ({btc_24h_pct:+.2f}%)]
-        - Higher-timeframe BTC 24h bias is bearish, BUT check 1H/15m price action and `failed_breakdown` before shorting crypto pairs.
-        - If immediate candle momentum has flipped bullish (`failed_breakdown`=true), DO NOT force blind shorts.
-        """
+        macro_alert = (
+            f"\n        [BEARISH 24H MACRO CONTEXT: BTC 24H ({btc_24h_pct:+.2f}%)]\n"
+            "        - Higher-timeframe BTC 24h bias is bearish, BUT check 1H/15m price action and `failed_breakdown` before shorting crypto pairs.\n"
+            "        - If immediate candle momentum has flipped bullish (`failed_breakdown`=true), DO NOT force blind shorts.\n        "
+        )
 
     sideways_clause = ""
-    if regime_str == "RANGING" or adx_val < 22.0:
+    if regime_str == "RANGING" or (adx_val > 0 and adx_val < 22.0):
         sideways_clause = """
         [SIDEWAYS / RANGE MARKET REGIME ACTIVE]
         - Market is range-bound (ADX < 22).
-        - Avoid chasing breakouts; either select clean SWEEP_REVERSION swing setups near range extremes or return HOLD.
+        - Avoid chasing mid-range chop; select clean SWEEP_REVERSION swing setups near range extremes (`failed_breakdown` / `failed_breakout` + rejection) or return HOLD.
         """
 
     active_pos_section = "No active positions currently."
@@ -861,46 +1050,49 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
     if pending_watchlist:
         pending_watch_section = json.dumps(pending_watchlist)
 
-    prompt = f"""
-    You are the Chief Macro Regime & SWING Strategist for {BOT_NAME}.
-
+    prompt = (
+        f"\n    You are the Chief Macro Regime & SWING Strategist for {BOT_NAME}.\n"
+        + """
     ======================================================================
     ROLE DIVISION (SWING ONLY — DO NOT PROPOSE SCALPS):
     ======================================================================
-    - Your trade selection responsibility is EXCLUSIVELY **SWING** setups (`FAST TRADE` / `SLOW TRADE`, 4h-24h horizon, ATR Stop-Loss 1.10%-1.50%, TP1 +1.3R [30%] / TP2 +2.2R [35%] / TP3 +3.5R [35%]).
+    - Your trade selection responsibility is EXCLUSIVELY **SWING** setups (`FAST TRADE` / `SLOW TRADE`, 4h-24h horizon, ATR Stop-Loss 1.10%-1.50%, TP1 +1.3R [30%] / TP2 +2.1R..2.2R [35%] / TP3 +3.2R..3.5R [35%]).
     - DO NOT propose 5m/15m micro-scalps here. A dedicated Scalp Sniper prompt handles short-term scalps separately.
     - Your other two duties are: (1) classifying the current market regime, and (2) auditing active positions & pending orders.
 
     ======================================================================
     STRICT ANTI-FAKE-ANALYSIS & EVIDENCE RULES:
     ======================================================================
-    1. DATA GROUNDING: Cite ONLY exact field values present in the JSON (`p`, `rsi_1h`, `rsi_4h`, `ema21_1h`, `ema21_dist_pct`, `chg_1h_pct`, `chg_4h_pct`, `atr_1h_pct`, `book_ratio`, `cvd_bias`, `whale_ls_ratio`). Never invent S/R zones or patterns not backed by the numbers.
+    1. DATA GROUNDING: Cite ONLY exact field values present in the JSON (`p`, `rsi_1h`, `rsi_4h`, `ema21_1h`, `ema21_dist_pct`, `adx_1h`, `rel_vol`, `chg_1h_pct`, `chg_4h_pct`, `atr_1h_pct`, `book_ratio`, `cvd_bias`, `whale_ls_ratio`). Never invent S/R zones, OI, or patterns not backed by the numbers.
     2. CONTRADICTION BAN: Never excuse a conflicting metric (e.g., never long with `cvd_bias`=="NEGATIVE", never short with `cvd_bias`=="POSITIVE"). If signals conflict, skip the coin.
     3. MANDATORY THESIS CITATIONS: Every `strategic_thesis` MUST include at least 3 exact supplied numeric metrics (e.g., `rsi_1h=54.2, rsi_4h=56.0, ema21_dist=+0.6%, book=1.25`).
-    4. PROFIT-HUNTING WITHOUT FAKE DATA: Select `1 to 2` highest-EV SWING setups whenever clean 1H/4H alignment exists (prioritize momentum continuation or `failed_breakdown`/`failed_breakout` sweeps with positive EV). Do NOT waste scan cycles in HOLD when qualifying setups exist; return `"action": "HOLD"` with `[]` ONLY if zero candidates pass the hard gates below.
+    4. PROFIT-HUNTING WITHOUT FAKE DATA: Select `1 to 2` highest-EV SWING setups whenever clean 1H/4H alignment exists (`TREND_MOMENTUM` continuation OR `SWEEP_REVERSION` sweep). Return `"action": "HOLD"` with `[]` ONLY if zero candidates pass the mode gates below.
 
     ======================================================================
-    SWING EVALUATION & REGIME RULES:
+    SWING EVALUATION & REGIME RULES (MODE-SPECIFIC):
     ======================================================================
-    1. HIGHER-TIMEFRAME SWING GATES (HARD REQUIREMENTS):
-       - For `LONG` Swing:
-         * `44.0 <= rsi_1h <= 62.0` AND `rsi_4h >= 44.0`
-         * `-0.8 <= ema21_dist_pct <= 1.2` (price holding near 1H EMA21, NEVER chase overextended > +1.2%)
-         * `book_ratio >= 0.95` AND `cvd_bias != "NEGATIVE"`
-         * `whale_ls_ratio <= 2.8` (never buy into extreme crowded retail/long liquidation traps)
-         * `failed_breakout == false` AND `live_candle_sig != "LIVE_BEARISH_EXPANSION"`
-         * Not extended near 24h top (`p >= hi * 0.992` or less than 1.0% clearance to 24h high)
-       - For `SHORT` Swing:
-         * `41.0 <= rsi_1h <= 57.0` AND `rsi_4h <= 58.0`
-         * `-1.2 <= ema21_dist_pct <= 0.8` (price holding near 1H EMA21, NEVER chase overextended < -1.2%)
-         * `book_ratio <= 1.05` AND `cvd_bias != "POSITIVE"`
-         * `whale_ls_ratio < 2.5` (never short into whale long defense)
-         * `failed_breakdown == false` AND `live_candle_sig != "LIVE_BULLISH_EXPANSION"`
-         * Not extended near 24h bottom (`p <= lo * 1.010` or less than 1.0% clearance to 24h low)
+    1. MODE A — `TREND_MOMENTUM` GATES:
+       - `LONG` Trend:
+         * `44.0 <= rsi_1h <= 66.0` AND `rsi_4h >= 44.0`
+         * `-0.8 <= ema21_dist_pct <= 1.8` AND `spread_pct <= 0.15`
+         * `book_ratio >= 0.85` AND `cvd_bias != "NEGATIVE"` AND `cvd_bias != "UNAVAILABLE"`
+         * `whale_ls_ratio <= 2.8` AND `failed_breakout == false` AND `live_candle_sig != "LIVE_BEARISH_EXPANSION"`
+         * Breakouts near 24h high (`p >= hi * 0.992`) are ONLY allowed when `adx_1h >= 25.0` and `rel_vol >= 1.25` and `cvd_bias == "POSITIVE"`.
+       - `SHORT` Trend:
+         * `39.0 <= rsi_1h <= 58.0` AND `rsi_4h <= 58.0`
+         * `-1.8 <= ema21_dist_pct <= 0.8` AND `spread_pct <= 0.15`
+         * `book_ratio <= 1.15` AND `cvd_bias != "POSITIVE"` AND `cvd_bias != "UNAVAILABLE"`
+         * `whale_ls_ratio < 2.5` AND `failed_breakdown == false` AND `live_candle_sig != "LIVE_BULLISH_EXPANSION"`
+         * Breakdowns near 24h low (`p <= lo * 1.010`) are ONLY allowed when `adx_1h >= 25.0` and `rel_vol >= 1.25` and `cvd_bias == "NEGATIVE"`.
 
-    2. ANTI-ANCHORING & REVERSAL DEFENSE:
-       The previous market regime (`previous_regime` = "{previous_regime}") is historical context only.
-       Evaluate current `chg_1h_pct`, `chg_4h_pct`, `completed_candle_sig`, `live_candle_sig`, `failed_breakdown`, and `failed_breakout` independently.
+    2. MODE B — `SWEEP_REVERSION` GATES (Range Extremes & Weekends):
+       - `LONG` Sweep: `failed_breakdown == true` or `completed_candle_sig == "BULLISH_REJECTION"`, `rsi_1h <= 52.0`, `cvd_bias != "NEGATIVE"`, `spread_pct <= 0.15`.
+       - `SHORT` Sweep: `failed_breakout == true` or `completed_candle_sig == "BEARISH_REJECTION"`, `rsi_1h >= 48.0`, `cvd_bias != "POSITIVE"`, `spread_pct <= 0.15`.
+
+    3. ANTI-ANCHORING & REVERSAL DEFENSE:
+"""
+        + f'       The previous market regime (`previous_regime` = "{previous_regime}") is historical context only.\n'
+        + """       Evaluate current `chg_1h_pct`, `chg_4h_pct`, `completed_candle_sig`, `live_candle_sig`, `failed_breakdown`, and `failed_breakout` independently.
        - If `failed_breakdown` is true on key assets, do NOT propose new shorts (`new_short_allowed = false` if market-wide).
        - If `failed_breakout` is true on key assets, do NOT propose new longs (`new_long_allowed = false` if market-wide).
 
@@ -920,38 +1112,29 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
        5. 0 to 2 A+ SWING opportunities grounded in 1H/4H telemetry
 
     [CURRENT ACCOUNT CAPITAL & MARGIN CAPACITY]
-    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD | Mode: {cap_mode}
-
-    [PREVIOUS REGIME & BTC MULTI-TIMEFRAME CONTEXT]
-    • Previous Cycle Regime: {previous_regime}
-    • BTC Technical Summary: {json.dumps(btc_regime)} | BTC 24h Change: {btc_24h_pct:+.2f}%
-    {macro_alert}
-    {sideways_clause}
-    {weekend_clause}
-
-    {live_news}
-
-    [ACTIVE POSITIONS - DEFENSE & REVERSAL AUDIT]
-    Format: [symbol, action, trade_speed, entry, curr_price, pnl_pct, peak_gain_pct, pullback_from_peak]
-    {active_pos_section}
-
-    [PENDING WATCHLIST & LIMIT ORDERS AUDIT (Stage 0 - Review for Invalidation)]
-    Format: [id, symbol, action, trade_speed, planned_entry, curr_price, dist_to_entry_pct, thesis, pending_mins, order_id]
-    {pending_watch_section}
-
-    [SWING UNIVERSE (Top 25 Liquid Perps — 1H/4H Structure & Order Flow)]
-    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_15m_pct, chg_1h_pct, chg_4h_pct, rsi_1h, rsi_4h, ema21_1h, ema21_dist_pct, atr_1h_pct, v_m (vol M$), fr (funding%), oi_m (OI M$), book_ratio, whale_ls_ratio, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, hi (24h high), lo (24h low)
-    {json.dumps(top_candidates)}
-
-    [USER DIRECTIVES]
-    {user_rules}
-
-    [RECENT POST-MORTEM LESSONS]
-    {lessons}
-
-    Respond ONLY in strict JSON format:
-    {{
-        "market_regime": {{
+"""
+        + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD | Mode: {cap_mode}\n\n"
+        + "    [PREVIOUS REGIME & BTC MULTI-TIMEFRAME CONTEXT]\n"
+        + f"    • Previous Cycle Regime: {previous_regime}\n"
+        + f"    • BTC Technical Summary: {json.dumps(btc_regime)} | BTC 24h Change: {btc_24h_pct:+.2f}%\n"
+        + f"    {macro_alert}\n"
+        + f"    {sideways_clause}\n"
+        + f"    {weekend_clause}\n\n"
+        + f"    {live_news}\n\n"
+        + "    [ACTIVE POSITIONS - DEFENSE & REVERSAL AUDIT]\n"
+        + "    Format: [symbol, action, trade_speed, entry, curr_price, pnl_pct, peak_gain_pct, pullback_from_peak]\n"
+        + f"    {active_pos_section}\n\n"
+        + "    [PENDING WATCHLIST & LIMIT ORDERS AUDIT (Stage 0 - Review for Invalidation)]\n"
+        + "    Format: [id, symbol, action, trade_speed, planned_entry, curr_price, dist_to_entry_pct, thesis, pending_mins, order_id]\n"
+        + f"    {pending_watch_section}\n\n"
+        + "    [SWING UNIVERSE (Top 25 Liquid Perps — 1H/4H Structure & Order Flow)]\n"
+        + "    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_15m_pct, chg_1h_pct, chg_4h_pct, rsi_1h, rsi_4h, ema21_1h, ema21_dist_pct, atr_1h_pct, adx_1h, rel_vol, v_m (vol M$), fr (funding%), oi_m (OI M$), book_ratio, whale_ls_ratio, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, hi (24h high), lo (24h low)\n"
+        + f"    {json.dumps(top_candidates)}\n\n"
+        + f"    [USER DIRECTIVES]\n    {user_rules}\n\n"
+        + f"    [RECENT POST-MORTEM LESSONS]\n    {lessons}\n\n"
+        + """    Respond ONLY in strict JSON format:
+    {
+        "market_regime": {
             "classification": "TREND_UP" | "TREND_DOWN" | "RANGE" | "BREAKOUT_CANDIDATE" | "BREAKDOWN_CANDIDATE" | "POSSIBLE_BULLISH_REVERSAL" | "CONFIRMED_BULLISH_REVERSAL" | "POSSIBLE_BEARISH_REVERSAL" | "CONFIRMED_BEARISH_REVERSAL" | "TRANSITION" | "HIGH_VOLATILITY" | "MACRO_SHOCK" | "LIQUIDITY_STRESS" | "UNCERTAIN",
             "higher_timeframe_bias": "BULLISH" | "BEARISH" | "NEUTRAL",
             "immediate_momentum": "BULLISH" | "BEARISH" | "NEUTRAL" | "CONFLICTED",
@@ -960,10 +1143,10 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
             "confidence": 0.85,
             "evidence": "1-sentence citing exact BTC/universe numbers from payload",
             "invalidation_conditions": "1-sentence concrete numeric invalidation trigger"
-        }},
+        },
         "action": "TRADE" | "HOLD",
         "selected_setups": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "action": "LONG" | "SHORT",
                 "strategy_mode": "TREND_MOMENTUM" | "SWEEP_REVERSION",
@@ -974,25 +1157,26 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
                 "confluence_signals": "1-sentence citing exact 1H/4H and order-flow metrics",
                 "contradictory_signals": "None or exact friction metric",
                 "strategic_thesis": "1-sentence SWING thesis citing exact rsi_1h, rsi_4h, ema21_dist_pct, chg_4h_pct, and cvd_bias/book_ratio"
-            }}
+            }
         ],
         "active_position_directives": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "verdict": "HOLD" | "REDUCE" | "EXIT" | "MOVE_STOP" | "TAKE_PARTIAL_PROFIT",
                 "reason": "1-sentence explanation citing real-time candle/price metrics"
-            }}
+            }
         ],
         "watchlist_directives": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "verdict": "KEEP" | "MODIFY" | "CANCEL",
                 "reason": "1-sentence explanation citing current price/candle metrics"
-            }}
+            }
         ],
         "macro_verdict": "1-sentence summary of market regime and 1H/4H swing conditions"
-    }}
+    }
     """
+    )
 
     try:
         t0 = time.time()
@@ -1003,13 +1187,14 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
                 {"role": "user", "content": prompt}
             ],
             response_format={"type": "json_object"},
-            temperature=0.05
+            temperature=0.05,
+            timeout=35.0
         )
         duration_ms = (time.time() - t0) * 1000.0
         raw_response = res.choices[0].message.content or "{}"
         parsed = extract_clean_json(raw_response)
         log_ai_interaction("GLOBAL_UNIVERSE", "SWING_MACRO_EVALUATION", prompt, raw_response, duration_ms)
-        return parsed
+        return parsed if isinstance(parsed, dict) and parsed else {"action": "HOLD", "selected_setups": [], "active_position_directives": [], "watchlist_directives": [], "macro_verdict": "Empty or invalid JSON returned"}
     except Exception as e:
         log_event("ERROR", "AI_SCANNER", f"AI Parse Error: {e}")
         return {"action": "HOLD", "selected_setups": [], "active_position_directives": [], "watchlist_directives": [], "macro_verdict": f"AI Error: {e}"}
@@ -1017,8 +1202,8 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
 def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict, btc_24h_pct: float, capital_info: dict = None, active_positions: list = None, pending_watchlist: list = None) -> dict:
     top_candidates = market_universe[:35]
 
-    cap_total = capital_info.get("total", 10000.0) if capital_info else 10000.0
-    cap_free = capital_info.get("free", 8000.0) if capital_info else 8000.0
+    cap_total = capital_info.get("total", 0.0) if capital_info else 0.0
+    cap_free = capital_info.get("free", 0.0) if capital_info else 0.0
 
     downside_bias = ""
     if btc_24h_pct <= -0.8:
@@ -1032,32 +1217,27 @@ def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict
     if pending_watchlist:
         pending_watch_section = json.dumps(pending_watchlist)
 
-    prompt = f"""
-    You are the Senior Institutional Order Flow Specialist & Risk Defender for {BOT_NAME}.
-    PRIMARY OBJECTIVES:
+    prompt = (
+        f"\n    You are the Senior Institutional Order Flow Specialist & Risk Defender for {BOT_NAME}.\n"
+        + """    PRIMARY OBJECTIVES:
     1. Exploit whale positioning WITHOUT falling for spoofed bid walls or crowded liquidation traps.
     2. Protect active profits: Identify sudden institutional distribution or whale flips against open positions.
     3. Audit pending watchlist limit orders: Purge limit orders where order flow, depth ratio, or top trader ratios have flipped against the planned entry.
 
     [PORTFOLIO CAPITAL ANCHOR]
-    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD
-
-    [BTC MACRO ANCHOR]
-    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%
-    {downside_bias}
-
-    [ACTIVE POSITIONS - WHALE REVERSAL AUDIT]
-    {active_pos_section}
-
-    [PENDING WATCHLIST & LIMIT ORDERS AUDIT (Stage 0 - Review for Invalidation)]
-    Format: [id, symbol, action, planned_entry, curr_price, dist_to_entry_pct, thesis, pending_mins, order_id]
-    {pending_watch_section}
-
-    [NATIVE BINANCE DERIVATIVES MICROSTRUCTURE]
-    Format: [s: symbol, p: price, c: 24h %, v_m: volume M$, fr: funding %, oi_m: Open Interest M$, book_ratio: bid/ask depth, whale_ls_ratio: top trader long/short ratio, hi: 24h high, lo: 24h low]
-    {json.dumps(top_candidates)}
-
-    INSTITUTIONAL RULES & TRAP PREVENTION:
+"""
+        + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD\n\n"
+        + "    [BTC MACRO ANCHOR]\n"
+        + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n"
+        + f"    {downside_bias}\n\n"
+        + f"    [ACTIVE POSITIONS - WHALE REVERSAL AUDIT]\n    {active_pos_section}\n\n"
+        + "    [PENDING WATCHLIST & LIMIT ORDERS AUDIT (Stage 0 - Review for Invalidation)]\n"
+        + "    Format: [id, symbol, action, planned_entry, curr_price, dist_to_entry_pct, thesis, pending_mins, order_id]\n"
+        + f"    {pending_watch_section}\n\n"
+        + "    [NATIVE BINANCE DERIVATIVES MICROSTRUCTURE]\n"
+        + "    Format: [s: symbol, p: price, c: 24h %, v_m: volume M$, fr: funding %, oi_m: Open Interest M$, book_ratio: bid/ask depth, whale_ls_ratio: top trader long/short ratio, hi: 24h high, lo: 24h low]\n"
+        + f"    {json.dumps(top_candidates)}\n\n"
+        + """    INSTITUTIONAL RULES & TRAP PREVENTION:
     1. WHALE LONG DEFENSE & TRAP RULE:
        - If whale_ls_ratio > 2.5, NEVER SHORT. Top institutional accounts are heavily defending support walls.
        - If BTC is red (< -0.5%) and whale_ls_ratio > 1.6, DO NOT LONG.
@@ -1071,49 +1251,55 @@ def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict
     5. WATCHLIST APPLICABILITY AUDIT:
        - If a pending limit order has order flow or top trader ratios flipping adversely, recommend CANCEL_INVALID to free the slot. Otherwise, recommend KEEP.
 
-    Respond ONLY in strict JSON:
-    {{
+"""
+        + """    Respond ONLY in strict JSON:
+    {
         "action": "TRADE" | "HOLD",
         "whale_setups": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "action": "LONG" | "SHORT",
                 "movement_probability": 85,
                 "whale_pattern": "LIQUIDATION_FLUSH" | "DISTRIBUTION_TRAP" | "GENUINE_ACCUMULATION",
                 "orderflow_thesis": "1-sentence technical edge citing OI, funding, and top trader positioning"
-            }}
+            }
         ],
         "active_position_directives": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "verdict": "HOLD" | "REDUCE" | "EXIT" | "MOVE_STOP" | "TAKE_PARTIAL_PROFIT",
                 "reason": "1-sentence explanation"
-            }}
+            }
         ],
         "watchlist_directives": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "verdict": "KEEP" | "MODIFY" | "CANCEL",
                 "reason": "1-sentence explanation"
-            }}
+            }
         ],
         "whale_verdict": "1-sentence summary of institutional positioning"
-    }}
+    }
     """
+    )
 
     try:
         t0 = time.time()
         res = ai_client.chat.completions.create(
             model="deepseek-chat",
-            messages=[{"role": "user", "content": prompt}],
+            messages=[
+                {"role": "system", "content": ANTI_FAKE_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt}
+            ],
             response_format={"type": "json_object"},
-            temperature=0.10
+            temperature=0.10,
+            timeout=35.0
         )
         duration_ms = (time.time() - t0) * 1000.0
         raw_response = res.choices[0].message.content or "{}"
         parsed = extract_clean_json(raw_response)
         log_ai_interaction("WHALE_RADAR", "BINANCE_MICROSTRUCTURE_WHALE_SCAN", prompt, raw_response, duration_ms)
-        return parsed
+        return parsed if isinstance(parsed, dict) and parsed else {"action": "HOLD", "whale_setups": [], "active_position_directives": [], "watchlist_directives": [], "whale_verdict": "Empty or invalid JSON"}
     except Exception as e:
         log_event("ERROR", "WHALE_SCANNER", f"AI Whale Scan Error: {e}")
         return {"action": "HOLD", "whale_setups": [], "active_position_directives": [], "watchlist_directives": [], "whale_verdict": f"AI Parsing Error: {e}"}
@@ -1129,94 +1315,90 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
     )
     valid_scalps = [
         m for m in market_universe
-        if m.get("v_m", 0) >= 10.0 and float(m.get("rel_vol", 1.0) or 1.0) >= 0.75 and float(m.get("atr_1h_pct", 1.0) or 1.0) >= 0.45
+        if m.get("v_m", 0) >= 10.0 and float(m.get("rel_vol", 0.0) or 0.0) >= 0.80 and float(m.get("atr_1h_pct", 0.0) or 0.0) >= 0.45 and float(m.get("spread_pct", 0.0) or 0.0) <= 0.10
     ]
-    filtered_scalps = valid_scalps[:20] if valid_scalps else [m for m in market_universe if m.get("v_m", 0) >= 10.0][:15]
+    filtered_scalps = valid_scalps[:20] if valid_scalps else [m for m in market_universe if m.get("v_m", 0) >= 10.0 and float(m.get("spread_pct", 0.0) or 0.0) <= 0.12][:15]
     top_scalp_candidates = [
         {k: m[k] for k in scalp_fields if k in m}
         for m in filtered_scalps
     ]
 
-    cap_total = capital_info.get("total", 10000.0) if capital_info else 10000.0
-    cap_free = capital_info.get("free", 8000.0) if capital_info else 8000.0
+    cap_total = capital_info.get("total", 0.0) if capital_info else 0.0
+    cap_free = capital_info.get("free", 0.0) if capital_info else 0.0
     scan_mins = max(1, int(SCAN_INTERVAL_SECONDS // 60))
     min_scalp_prob = int(max(SCALP_MIN_PROBABILITY, 75.0))
 
     btc_market_bias = ""
     if btc_24h_pct < -0.4:
-        btc_market_bias = f"""
-    [CRITICAL MARKET REGIME DIRECTIVE: BEARISH / RED BTC ({btc_24h_pct:+.2f}%)]
-    - Bitcoin is currently red ({btc_24h_pct:+.2f}%).
-    - NEVER propose LONG scalps on falling CRYPTO altcoins (bid walls in red tape can be spoofed exit liquidity).
-    - Prioritize SHORT scalps ONLY when `cvd_bias != "POSITIVE"` and `book_ratio <= 0.88`.
-    """
+        btc_market_bias = (
+            f"\n    [CRITICAL MARKET REGIME DIRECTIVE: BEARISH / RED BTC ({btc_24h_pct:+.2f}%)]\n"
+            f"    - Bitcoin is currently red ({btc_24h_pct:+.2f}%).\n"
+            '    - NEVER propose LONG scalps on falling CRYPTO altcoins (bid walls in red tape can be spoofed exit liquidity).\n'
+            '    - Prioritize SHORT scalps ONLY when `cvd_bias == "NEGATIVE"` or (`cvd_bias != "POSITIVE"` and `book_ratio <= 0.90`).\n    '
+        )
     elif btc_24h_pct > 0.8:
-        btc_market_bias = f"""
-    [CRITICAL MARKET REGIME DIRECTIVE: BULLISH / GREEN BTC ({btc_24h_pct:+.2f}%)]
-    - Bitcoin is strong ({btc_24h_pct:+.2f}%).
-    - Prioritize LONG scalps ONLY when `cvd_bias != "NEGATIVE"` and `book_ratio >= 1.15`.
-    """
+        btc_market_bias = (
+            f"\n    [CRITICAL MARKET REGIME DIRECTIVE: BULLISH / GREEN BTC ({btc_24h_pct:+.2f}%)]\n"
+            f"    - Bitcoin is strong ({btc_24h_pct:+.2f}%).\n"
+            '    - Prioritize LONG scalps ONLY when `cvd_bias == "POSITIVE"` or (`cvd_bias != "NEGATIVE"` and `book_ratio >= 1.12`).\n    '
+        )
 
-    prompt = f"""
-    You are the Chief Short-Term Microstructure SCALP Specialist for {BOT_NAME}.
-
+    prompt = (
+        f"\n    You are the Chief Short-Term Microstructure SCALP Specialist for {BOT_NAME}.\n"
+        + """
     ======================================================================
     ROLE DIVISION (SCALP ONLY — DO NOT PROPOSE SWINGS):
     ======================================================================
-    - Your responsibility is EXCLUSIVELY short-term **SCALP** setups (`SCALP TRADE`, 15m-90m horizon, ATR SL 0.90%-1.20%, TP1 +1.1R [30%] / TP2 +2.0R [35%] / TP3 +3.2R [35%], running on the {scan_mins}-minute cycle).
-    - DO NOT propose slow multi-hour swing trades. A separate Swing/Macro prompt handles 1H/4H swings.
-    - Max concurrent cap is {MAX_CORRELATED_SCALPS_PER_SIDE} scalps per direction and 2 scalps total alongside swing slots.
-
+"""
+        + f"    - Your responsibility is EXCLUSIVELY short-term **SCALP** setups (`SCALP TRADE`, 15m-90m horizon, ATR SL 0.90%-1.20%, TP1 +1.4R [30%] / TP2 +2.2R [35%] / TP3 +3.4R [35%], running on the {scan_mins}-minute cycle).\n"
+        + "    - DO NOT propose slow multi-hour swing trades. A separate Swing/Macro prompt handles 1H/4H swings.\n"
+        + f"    - Max concurrent cap is {MAX_CORRELATED_SCALPS_PER_SIDE} scalps per direction and 2 scalps total alongside swing slots.\n"
+        + """
     ======================================================================
     STRICT ANTI-FAKE-ANALYSIS & PROFIT-HUNTING RULES:
     ======================================================================
-    1. DATA GROUNDING: Cite ONLY exact values from the JSON payload (`p`, `vwap`, `ema9`, `chg_5m_pct`, `chg_15m_pct`, `rel_vol`, `book_ratio`, `cvd_bias`, `rsi_1h`, `ema21_dist_pct`). Never invent S/R levels, order-flow claims, or patterns not in the payload.
+    1. DATA GROUNDING: Cite ONLY exact values from the JSON payload (`p`, `vwap`, `ema9`, `chg_5m_pct`, `chg_15m_pct`, `rel_vol`, `spread_pct`, `book_ratio`, `cvd_bias`, `rsi_1h`, `ema21_dist_pct`). Never invent S/R levels, order-flow claims, or patterns not in the payload.
     2. CONTRADICTION BAN: NEVER rationalize a contradicting signal (e.g., never long with `cvd_bias == "NEGATIVE"`, never short with `cvd_bias == "POSITIVE"`).
     3. SPOOFING FILTER: L2 `book_ratio` alone is insufficient without non-opposing CVD and price/candle confirmation (`p > vwap` or `fast_bull_rev` for LONG; `p < vwap` or `fast_bear_rev` for SHORT).
     4. MANDATORY THESIS CITATIONS: Every `scalp_thesis` MUST cite at least 3 exact supplied numeric values (e.g., `book_ratio=1.45, chg_15m=+0.42%, rel_vol=1.6, rsi_1h=54.1, cvd=POSITIVE`).
-    5. PROFIT-HUNTING PRIORITY: Actively identify the top `1 to 2` highest-EV, fastest-turnover scalp setups with clean book skew + momentum/sweep alignment (`failed_breakdown`/`failed_breakout`/`fast_bull_rev`/`fast_bear_rev`). Do NOT stay idle in HOLD if qualifying setups exist; return `"HOLD"` with `[]` ONLY if zero setups pass the hard gates below.
+    5. PROFIT-HUNTING PRIORITY: Actively identify the top `1 to 2` highest-EV, fastest-turnover scalp setups with clean 5m/15m velocity + CVD/book alignment (`failed_breakdown`/`failed_breakout`/`fast_bull_rev`/`fast_bear_rev`). Do NOT stay idle in HOLD if qualifying setups exist; return `"HOLD"` with `[]` ONLY if zero setups pass the hard gates below.
 
     [PORTFOLIO CAPITAL ANCHOR]
-    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD
-
-    [BTC MACRO ANCHOR]
-    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%
-    {btc_market_bias}
-
-    [SCALP MICROSTRUCTURE UNIVERSE (Top 20 Liquid Perps)]
-    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_5m_pct, chg_15m_pct, vwap, ema9, ema20, swing_hi, swing_lo, v_m (vol M$), rel_vol, body_pct, u_wick_pct, l_wick_pct, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, fast_bull_rev, fast_bear_rev, book_ratio, whale_ls_ratio, rsi_1h, ema21_dist_pct, atr_1h_pct, hi (24h high), lo (24h low)
-    {json.dumps(top_scalp_candidates)}
-
-    HARD SCALP QUALIFICATION GATES (ALL MUST PASS):
-    1. DEAD CHOP & OVER-EXTENDED FILTER:
-       - Disqualify dead chop (`rel_vol < 0.75` or `atr_1h_pct < 0.45`).
-       - Disqualify assets already up > +9% or down < -8% in 24h.
+"""
+        + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD\n\n"
+        + "    [BTC MACRO ANCHOR]\n"
+        + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n"
+        + f"    {btc_market_bias}\n\n"
+        + "    [SCALP MICROSTRUCTURE UNIVERSE (Top 20 Liquid Perps)]\n"
+        + "    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_5m_pct, chg_15m_pct, vwap, ema9, ema20, swing_hi, swing_lo, v_m (vol M$), rel_vol, body_pct, u_wick_pct, l_wick_pct, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, fast_bull_rev, fast_bear_rev, book_ratio, whale_ls_ratio, rsi_1h, ema21_dist_pct, atr_1h_pct, hi (24h high), lo (24h low)\n"
+        + f"    {json.dumps(top_scalp_candidates)}\n\n"
+        + """    HARD SCALP QUALIFICATION GATES (ALL MUST PASS):
+    1. DEAD CHOP, SPREAD & OVER-EXTENDED FILTER:
+       - Disqualify dead chop (`rel_vol < 0.80` or `atr_1h_pct < 0.45`) or wide spreads (`spread_pct > 0.10`).
+       - Disqualify assets already up > +12% or down < -10% in 24h.
     2. LONG SCALP (ALL REQUIRED):
-       - `book_ratio >= 1.15` AND `cvd_bias != "NEGATIVE"` (prefer `"POSITIVE"`)
-       - `p > vwap` or `p > ema9` or `fast_bull_rev == true`
-       - `44.0 <= rsi_1h <= 63.0` AND `-0.8 <= ema21_dist_pct <= 1.0`
-       - `chg_15m_pct <= 0.85` (NEVER chase a vertical 15m pump)
+       - `cvd_bias != "NEGATIVE"` AND `cvd_bias != "UNAVAILABLE"` AND `book_ratio >= 0.90` (prefer `>= 1.12`)
+       - `p >= vwap` or `p >= ema9` or `fast_bull_rev == true`
+       - `35.0 <= rsi_1h <= 68.0` AND `chg_15m_pct <= 1.25` (NEVER chase a vertical 15m spike)
        - `whale_ls_ratio <= 2.8` (never buy into crowded long liquidity traps)
        - `failed_breakout == false` AND `fast_bear_rev == false` AND `live_candle_sig != "LIVE_BEARISH_EXPANSION"`
-       - Not chasing within 0.8% of 24h high (`p >= hi * 0.992`)
     3. SHORT SCALP (ALL REQUIRED):
-       - `book_ratio <= 0.88` AND `cvd_bias != "POSITIVE"` (prefer `"NEGATIVE"`)
-       - `p < vwap` or `p < ema9` or `fast_bear_rev == true`
-       - `41.0 <= rsi_1h <= 57.0` AND `-1.0 <= ema21_dist_pct <= 0.8` AND `whale_ls_ratio < 2.5`
-       - `chg_15m_pct >= -0.85` (NEVER chase a vertical 15m dump)
+       - `cvd_bias != "POSITIVE"` AND `cvd_bias != "UNAVAILABLE"` AND `book_ratio <= 1.12` (prefer `<= 0.88`)
+       - `p <= vwap` or `p <= ema9` or `fast_bear_rev == true`
+       - `32.0 <= rsi_1h <= 65.0` AND `chg_15m_pct >= -1.25` (NEVER chase a vertical 15m dump)
+       - `whale_ls_ratio < 2.5`
        - `failed_breakdown == false` AND `fast_bull_rev == false` AND `live_candle_sig != "LIVE_BULLISH_EXPANSION"`
-       - Not chasing within 1.0% of 24h low (`p <= lo * 1.010`)
     4. ASSET CLASS AWARENESS:
        - If `asset_class == "TRADFI"`, judge purely by its own microstructure, `cvd_bias`, `book_ratio`, and `rsi_1h` rather than BTC direction.
 
     SCALPING PROBABILITY ASSESSMENT:
-    Compute an honest integer `scalp_probability` (70–95) from actual metric confluence. Return the top 1 to 2 setups with `scalp_probability >= {min_scalp_prob}` when available, or `"action": "HOLD"` with `"scalp_setups": []` if none qualify.
-
-    Respond ONLY in strict JSON:
-    {{
+"""
+        + f'    Compute an honest integer `scalp_probability` (70–95) from actual metric confluence. Return the top 1 to 2 setups with `scalp_probability >= {min_scalp_prob}` when available, or `"action": "HOLD"` with `"scalp_setups": []` if none qualify.\n\n'
+        + """    Respond ONLY in strict JSON:
+    {
         "action": "TRADE" | "HOLD",
         "scalp_setups": [
-            {{
+            {
                 "symbol": "SYMBOL/USDT:USDT",
                 "action": "LONG" | "SHORT",
                 "scalp_probability": 82,
@@ -1225,11 +1407,12 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
                 "trade_speed": "SCALP TRADE",
                 "coin_trend": "SCALP_SNIPER",
                 "scalp_thesis": "1-sentence SCALP thesis citing exact book_ratio, cvd_bias, chg_15m_pct, rel_vol, and rsi_1h"
-            }}
+            }
         ],
         "scalp_verdict": "1-sentence summary of current 5m-15m scalp conditions"
-    }}
+    }
     """
+    )
 
     try:
         t0 = time.time()
@@ -1240,13 +1423,14 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
                 {"role": "user", "content": prompt}
             ],
             response_format={"type": "json_object"},
-            temperature=0.05
+            temperature=0.05,
+            timeout=35.0
         )
         duration_ms = (time.time() - t0) * 1000.0
         raw_response = res.choices[0].message.content or "{}"
         parsed = extract_clean_json(raw_response)
         log_ai_interaction("SCALP_SNIPER", "HIGH_SPEED_SCALP_SCAN", prompt, raw_response, duration_ms)
-        return parsed
+        return parsed if isinstance(parsed, dict) and parsed else {"action": "HOLD", "scalp_setups": [], "scalp_verdict": "Empty or invalid JSON returned"}
     except Exception as e:
         log_event("ERROR", "SCALP_SCANNER", f"AI Scalp Scan Error: {e}")
         return {"action": "HOLD", "scalp_setups": [], "scalp_verdict": f"AI Parsing Error: {e}"}
@@ -1367,10 +1551,18 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
             log_event("WARN", "SCANNER", f"24h drawdown floor reached ({daily_loss:.2f}%).")
             return
 
-        # 2. Fetch Current Capital & Dynamic Balance
+        # 2. Fetch Current Capital & Dynamic Balance (Never fabricate $10k fallback in LIVE/TESTNET)
         capital_info = fetch_current_account_capital()
-        account_balance = float(capital_info.get("total", 10000.0))
+        account_balance = float(capital_info.get("total") or 0.0)
         log_event("INFO", "CAPITAL", f"Current Capital Checked: ${account_balance:.2f} USD ({capital_info.get('mode', TRADING_MODE)})")
+        if account_balance <= 0.0:
+            log_event("ERROR", "CAPITAL", "Account balance is $0.00 or unavailable from exchange. Aborting scan rather than sizing from fake capital.")
+            if is_manual_scan and chat_id and context:
+                try:
+                    await context.bot.send_message(chat_id=int(chat_id), text="⚠️ <b>Scan Aborted:</b> Account balance is $0.00 or unavailable from Binance.", parse_mode="HTML")
+                except Exception:
+                    pass
+            return
 
         active_positions_payload = []
         pending_watchlist_payload = []
@@ -1437,8 +1629,8 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 log_event("WARN", "BTC_TICKER", f"BTC ticker fetch warning: {e_t}")
                 return {"percentage": 0.0}
 
-        btc_candles_task = asyncio.to_thread(fetch_candles, "BTC/USDT:USDT", "1h", 35)
-        btc_4h_task = asyncio.to_thread(fetch_candles, "BTC/USDT:USDT", "4h", 15)
+        btc_candles_task = asyncio.to_thread(fetch_candles, "BTC/USDT:USDT", "1h", 100)
+        btc_4h_task = asyncio.to_thread(fetch_candles, "BTC/USDT:USDT", "4h", 60)
         btc_ticker_task = asyncio.to_thread(_safe_fetch_btc_ticker)
         async def _noop_news():
             return "News skipped for targeted scan."
@@ -1450,7 +1642,16 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
             btc_candles_task, btc_4h_task, btc_ticker_task, news_task, tickers_task
         )
 
-        btc_regime = calculate_adx_regime(btc_candles) if btc_candles else {"regime": "RANGING", "adx": 18.0}
+        if not market_universe:
+            log_event("WARN", "PROFIT_ENGINE", "No verified real-data market candidates returned from Binance. Standing aside.")
+            if is_manual_scan and chat_id and context:
+                try:
+                    await context.bot.send_message(chat_id=int(chat_id), text="⚠️ <b>Scan Aborted:</b> No verified live market candidates returned from Binance.", parse_mode="HTML")
+                except Exception:
+                    pass
+            return
+
+        btc_regime = calculate_adx_regime(btc_candles) if btc_candles else {"regime": "INSUFFICIENT_DATA", "adx": 0.0}
         btc_24h_pct = float(btc_ticker.get("percentage") or 0.0)
         if btc_candles and len(btc_candles) >= 5:
             btc_1h_chg = round((btc_candles[-1]["close"] - btc_candles[-2]["close"]) / btc_candles[-2]["close"] * 100.0, 2) if btc_candles[-2]["close"] > 0 else 0.0
@@ -1507,15 +1708,16 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
 
         # 5. Market Regime Logging & Anti-Anchoring State Persistence
         regime_str = btc_regime.get("regime", "RANGING")
-        market_regime_info = macro_decision.get("market_regime", {})
+        raw_regime_info = macro_decision.get("market_regime")
+        market_regime_info = raw_regime_info if isinstance(raw_regime_info, dict) else {}
         new_long_allowed = True
         new_short_allowed = True
         if market_regime_info:
             reg_name = market_regime_info.get("classification") or regime_str
             reg_conf = float(market_regime_info.get("confidence") or 0.85)
-            reg_ev = market_regime_info.get("evidence", "")
-            htf_bias = market_regime_info.get("higher_timeframe_bias", "NEUTRAL")
-            imm_mom = market_regime_info.get("immediate_momentum", "NEUTRAL")
+            reg_ev = str(market_regime_info.get("evidence") or "")
+            htf_bias = str(market_regime_info.get("higher_timeframe_bias") or "NEUTRAL")
+            imm_mom = str(market_regime_info.get("immediate_momentum") or "NEUTRAL")
             if isinstance(market_regime_info.get("new_long_allowed"), bool):
                 new_long_allowed = market_regime_info.get("new_long_allowed")
             if isinstance(market_regime_info.get("new_short_allowed"), bool):
@@ -1530,18 +1732,22 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 f"Institutional Market Regime: {reg_name} (Prev: {previous_regime} | HTF: {htf_bias} | Immediate: {imm_mom} | Conf: {reg_conf:.2f}). Evidence: {reg_ev}"
             )
 
-        # 6. Apply AI Watchlist Applicability Directives (Stage 0 Audit)
+        # 6. Apply AI Watchlist Applicability Directives (Stage 0 Audit - Deduplicated by Symbol)
         all_watchlist_directives = (
-            macro_decision.get("watchlist_directives", []) +
-            whale_decision.get("watchlist_directives", [])
+            (macro_decision.get("watchlist_directives") or []) +
+            (whale_decision.get("watchlist_directives") or [])
         )
+        processed_watch_syms = set()
 
         for w_dir in all_watchlist_directives:
+            if not isinstance(w_dir, dict):
+                continue
             w_sym = w_dir.get("symbol")
             w_verdict = str(w_dir.get("verdict") or "KEEP").upper()
             w_reason = w_dir.get("reason", "")
-            if not w_sym or w_verdict not in ("CANCEL", "CANCEL_INVALID"):
+            if not w_sym or w_sym in processed_watch_syms or w_verdict not in ("CANCEL", "CANCEL_INVALID"):
                 continue
+            processed_watch_syms.add(w_sym)
 
             match_pending = next((p for p in pending_watchlist_payload if p["symbol"] == w_sym), None)
             if not match_pending:
@@ -1572,39 +1778,49 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 except Exception:
                     pass
 
-        # 7. Apply Institutional Position Defense Directives (HOLD, REDUCE, EXIT, MOVE_STOP, TAKE_PARTIAL_PROFIT)
+        # 7. Apply Institutional Position Defense Directives (Deduplicated by Symbol)
         all_reversal_directives = (
-            macro_decision.get("active_position_directives", []) +
-            whale_decision.get("active_position_directives", [])
+            (macro_decision.get("active_position_directives") or []) +
+            (whale_decision.get("active_position_directives") or [])
         )
+        processed_pos_syms = set()
 
         for directive in all_reversal_directives:
+            if not isinstance(directive, dict):
+                continue
             d_sym = directive.get("symbol")
             d_verdict = str(directive.get("verdict") or "HOLD").upper()
             d_reason = directive.get("reason", "")
-            if not d_sym or d_verdict == "HOLD":
+            if not d_sym or d_verdict == "HOLD" or d_sym in processed_pos_syms:
                 continue
 
             match_pos = next((p for p in active_positions_payload if p["symbol"] == d_sym), None)
             if not match_pos:
                 continue
+            processed_pos_syms.add(d_sym)
 
             # EXIT / HARVEST_NOW: Full emergency exit on thesis invalidation or momentum collapse
             if d_verdict in ("EXIT", "HARVEST_NOW"):
                 if match_pos["pnl_pct"] >= 0.50 or any(k in d_reason.upper() for k in ["REVERSAL", "SHOCK", "INVALID", "FLIP", "COLLAPSE"]):
-                    if match_pos["sl_order_id"]:
-                        await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], match_pos["sl_order_id"])
-                    if match_pos.get("tp1_order_id"):
-                        await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], match_pos["tp1_order_id"])
+                    for oid in (match_pos.get("sl_order_id"), match_pos.get("tp1_order_id")):
+                        if oid:
+                            await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], oid)
+                    # Also cancel any tp2/tp3 orders stored in DB
+                    with get_db_connection() as c_tp:
+                        tp_row = c_tp.execute("SELECT binance_tp2_id, binance_tp3_id FROM watched_signals WHERE id = ?", (match_pos["id"],)).fetchone()
+                    if tp_row:
+                        for tp_oid in (tp_row["binance_tp2_id"], tp_row["binance_tp3_id"]):
+                            if tp_oid:
+                                await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], tp_oid)
                     if TRADING_MODE in ("LIVE", "TESTNET"):
-                        close_qty = match_pos["executed_qty"] * match_pos["remaining_ratio"]
+                        close_qty = float(match_pos["executed_qty"] or 0.0)
                         if close_qty > 0:
                             await asyncio.to_thread(emergency_binance_market_close, match_pos["symbol"], match_pos["action"], close_qty)
 
                     net_leg_pnl = match_pos["pnl_pct"] - ROUND_TRIP_FEE_PCT
                     final_pnl = round(match_pos["partial_realized_pnl"] + (match_pos["remaining_ratio"] * net_leg_pnl), 2)
                     with get_db_connection() as conn:
-                        conn.execute("UPDATE watched_signals SET status = 'COMPLETED', realized_pnl = ?, remaining_ratio = 0.0, exit_reason = 'AI_DEFENSE_EXIT', movement_tag = '🎯 AI_DEFENSE_EXIT', last_updated = CURRENT_TIMESTAMP WHERE id = ?", (final_pnl, match_pos["id"]))
+                        conn.execute("UPDATE watched_signals SET status = 'COMPLETED', realized_pnl = ?, remaining_ratio = 0.0, exit_reason = 'AI_DEFENSE_EXIT', movement_tag = '🎯 AI_DEFENSE_EXIT', binance_sl_order_id = '', binance_tp1_id = '', binance_tp2_id = '', binance_tp3_id = '', last_updated = CURRENT_TIMESTAMP WHERE id = ?", (final_pnl, match_pos["id"]))
 
                     log_event("INFO", "AI_DEFENSE", f"Position exited on {d_sym} ({d_verdict}): {final_pnl:+.2f}% net. Reason: {d_reason}")
                     if chat_id and context:
@@ -1621,32 +1837,51 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                         except Exception:
                             pass
 
-            # REDUCE / TAKE_PARTIAL_PROFIT: Bank 50% partial profits and move stop to break-even
+            # REDUCE / TAKE_PARTIAL_PROFIT: Bank 50% partial profits, sync TP/SL brackets for remaining size, and move stop to BE
             elif d_verdict in ("REDUCE", "TAKE_PARTIAL_PROFIT") and match_pos["pnl_pct"] >= 0.45 and match_pos["remaining_ratio"] > 0.50:
-                reduce_ratio = 0.50
-                reduce_qty = safe_amount_to_precision(match_pos["symbol"], match_pos["executed_qty"] * reduce_ratio)
+                current_qty = float(match_pos["executed_qty"] or 0.0)
+                min_lot = get_symbol_min_qty(match_pos["symbol"])
+                reduce_qty = safe_amount_to_precision(match_pos["symbol"], current_qty * 0.50) if current_qty > 0 else 0.0
+                rem_qty = max(0.0, round(current_qty - reduce_qty, 8))
+                if TRADING_MODE in ("LIVE", "TESTNET") and (current_qty <= 0 or rem_qty < min_lot):
+                    log_event("INFO", "AI_DEFENSE", f"Skipped partial reduce on {d_sym}: remaining qty {rem_qty} below min lot {min_lot}.")
+                    continue
                 if reduce_qty > 0 and TRADING_MODE in ("LIVE", "TESTNET"):
                     await asyncio.to_thread(emergency_binance_market_close, match_pos["symbol"], match_pos["action"], reduce_qty)
-                
+
+                closed_orig_fraction = round(match_pos["remaining_ratio"] * 0.50, 4)
                 net_partial_pnl = match_pos["pnl_pct"] - ROUND_TRIP_FEE_PCT
-                accrued_pnl = round(match_pos["partial_realized_pnl"] + (reduce_ratio * net_partial_pnl), 2)
-                new_remaining = round(match_pos["remaining_ratio"] - reduce_ratio, 2)
-                
-                # Move stop to break-even on the remaining half
+                accrued_pnl = round(match_pos["partial_realized_pnl"] + (closed_orig_fraction * net_partial_pnl), 4)
+                new_remaining = round(max(0.0, match_pos["remaining_ratio"] - closed_orig_fraction), 4)
+
                 be_sl = round(match_pos["entry"] * 1.0015, 6) if match_pos["action"] == "LONG" else round(match_pos["entry"] * 0.9985, 6)
-                if match_pos["sl_order_id"]:
-                    await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], match_pos["sl_order_id"])
+                with get_db_connection() as c_tp:
+                    tp_row = c_tp.execute("SELECT target_1, target_2, target_3, binance_tp1_id, binance_tp2_id, binance_tp3_id FROM watched_signals WHERE id = ?", (match_pos["id"],)).fetchone()
+                for oid in (match_pos["sl_order_id"], tp_row["binance_tp1_id"] if tp_row else "", tp_row["binance_tp2_id"] if tp_row else "", tp_row["binance_tp3_id"] if tp_row else ""):
+                    if oid:
+                        await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], oid)
+
                 new_sl_id = ""
-                rem_qty = safe_amount_to_precision(match_pos["symbol"], match_pos["executed_qty"] * new_remaining)
+                new_tp2_id = ""
+                new_tp3_id = ""
                 if rem_qty > 0 and TRADING_MODE in ("LIVE", "TESTNET"):
                     new_sl_id = await asyncio.to_thread(place_binance_stop_loss, match_pos["symbol"], match_pos["action"], rem_qty, be_sl)
+                    if tp_row:
+                        q_half = safe_amount_to_precision(match_pos["symbol"], rem_qty * 0.50)
+                        q_tail = max(0.0, round(rem_qty - q_half, 8))
+                        if float(tp_row["target_2"] or 0) > 0 and q_half >= min_lot:
+                            new_tp2_id = await asyncio.to_thread(place_binance_take_profit, match_pos["symbol"], match_pos["action"], q_half, float(tp_row["target_2"]))
+                        if float(tp_row["target_3"] or 0) > 0 and q_tail >= min_lot:
+                            new_tp3_id = await asyncio.to_thread(place_binance_take_profit, match_pos["symbol"], match_pos["action"], q_tail, float(tp_row["target_3"]))
 
                 with get_db_connection() as conn:
                     conn.execute("""
                         UPDATE watched_signals 
-                        SET remaining_ratio = ?, partial_realized_pnl = ?, current_sl = ?, binance_sl_order_id = ?, movement_tag = '💰 AI_PARTIAL_HARVEST', last_updated = CURRENT_TIMESTAMP 
+                        SET executed_qty = ?, remaining_ratio = ?, partial_realized_pnl = ?, current_sl = ?, binance_sl_order_id = ?,
+                            binance_tp1_id = '', binance_tp2_id = ?, binance_tp3_id = ?,
+                            movement_tag = '💰 AI_PARTIAL_HARVEST', last_updated = CURRENT_TIMESTAMP 
                         WHERE id = ? AND status = 'WATCHING'
-                    """, (new_remaining, accrued_pnl, be_sl, new_sl_id, match_pos["id"]))
+                    """, (rem_qty, new_remaining, accrued_pnl, be_sl, new_sl_id, new_tp2_id, new_tp3_id, match_pos["id"]))
 
                 log_event("INFO", "AI_DEFENSE", f"Partial 50% harvested on {d_sym} ({d_verdict}): {net_partial_pnl:+.2f}%. Remaining: {new_remaining*100:.0f}%. Reason: {d_reason}")
                 if chat_id and context:
@@ -1671,7 +1906,7 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                     if match_pos["sl_order_id"]:
                         await asyncio.to_thread(cancel_binance_order, match_pos["symbol"], match_pos["sl_order_id"])
                     new_sl_id = ""
-                    rem_qty = safe_amount_to_precision(match_pos["symbol"], match_pos["executed_qty"] * match_pos["remaining_ratio"])
+                    rem_qty = safe_amount_to_precision(match_pos["symbol"], float(match_pos["executed_qty"] or 0.0)) if float(match_pos["executed_qty"] or 0.0) > 0 else 0.0
                     if rem_qty > 0 and TRADING_MODE in ("LIVE", "TESTNET"):
                         new_sl_id = await asyncio.to_thread(place_binance_stop_loss, match_pos["symbol"], match_pos["action"], rem_qty, tighter_sl)
 
@@ -1685,7 +1920,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
 
         # Ingest AI Swing/Macro Setups (Strictly SWING: FAST TRADE / SLOW TRADE)
         if macro_decision.get("action") == "TRADE":
-            for setup in macro_decision.get("selected_setups", []):
+            for setup in (macro_decision.get("selected_setups") or []):
+                if not isinstance(setup, dict):
+                    continue
                 raw_speed = str(setup.get("trade_speed") or "FAST TRADE").upper()
                 swing_speed = "SLOW TRADE" if "SLOW" in raw_speed else "FAST TRADE"
                 raw_candidates.append({
@@ -1701,7 +1938,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
 
         # Ingest Whale Order Flow Setups (FROZEN by default to eliminate counter-trend drag)
         if ENABLE_WHALE_SIGNALS and whale_decision.get("action") == "TRADE":
-            for setup in whale_decision.get("whale_setups", []):
+            for setup in (whale_decision.get("whale_setups") or []):
+                if not isinstance(setup, dict):
+                    continue
                 prob = float(setup.get("movement_probability") or 75.0)
                 if prob >= WHALE_MIN_PROBABILITY:
                     raw_candidates.append({
@@ -1721,7 +1960,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
         # Ingest AI Scalp Sniper Setups (Strictly SCALP)
         min_scalp_prob = max(SCALP_MIN_PROBABILITY, 75.0)
         if scalp_decision.get("action") == "TRADE":
-            for setup in scalp_decision.get("scalp_setups", []):
+            for setup in (scalp_decision.get("scalp_setups") or []):
+                if not isinstance(setup, dict):
+                    continue
                 prob = float(setup.get("scalp_probability") or setup.get("movement_probability") or 0.0)
                 if prob >= min_scalp_prob:
                     raw_candidates.append({
@@ -1758,8 +1999,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 log_event("INFO", "ANTI_FAKE_GATE", f"Rejected {act} on {sym} ({cand['source']}): Thesis lacked concrete numeric evidence.")
                 continue
 
+            # Anti-Fake Guard: reject setups without real universe telemetry or concrete numeric thesis grounding
             concession_patterns = [
-                r"\bthough\b", r"\balthough\b", r"\bdespite\b", r"\beven though\b",
+                r"\bdespite\b", r"\beven though\b",
                 r"\bbelow the\b.*\bgate\b", r"\babove the\b.*\bgate\b", r"\bfails?\b.*\bgate\b"
             ]
             if any(re.search(pat, thesis_txt, re.IGNORECASE) for pat in concession_patterns):
@@ -1768,38 +2010,51 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
 
             bridge = bridge_symbol_formats(sym)
             cand_info = next((m for m in market_universe if m["s"] == bridge["ccxt"] or m["s"] == sym), None)
-            curr_price = float(cand_info["p"]) if cand_info else await asyncio.to_thread(fetch_real_perp_market_price, bridge["ccxt"])
+            if not cand_info or not cand_info.get("has_real_candles"):
+                log_event("INFO", "ANTI_FAKE_GATE", f"Rejected {act} on {sym}: Symbol lacks verified real candle/microstructure data in universe.")
+                continue
+
+            curr_price = float(cand_info.get("p") or 0.0)
             if curr_price <= 0:
                 continue
 
-            c1h = await asyncio.to_thread(fetch_candles, bridge["ccxt"], "1h", 30)
-            c4h = await asyncio.to_thread(fetch_candles, bridge["ccxt"], "4h", 30)
+            # Reuse already-fetched 100-bar 1H / 60-bar 4H telemetry (zero duplicate API calls, zero fake fallbacks)
+            rsi_1h = float(cand_info["rsi_1h"])
+            rsi_4h = float(cand_info["rsi_4h"])
+            atr_1h = float(cand_info["atr_1h_val"])
+            ema21_1h = float(cand_info["ema21_1h"])
+            adx_1h = float(cand_info.get("adx_1h") or 0.0)
+            if rsi_1h <= 0 or rsi_4h <= 0 or atr_1h <= 0 or ema21_1h <= 0:
+                log_event("INFO", "ANTI_FAKE_GATE", f"Rejected {act} on {sym}: Incomplete real indicator values.")
+                continue
 
-            rsi_1h = calculate_rsi([c["close"] for c in c1h]) if c1h else float(cand_info.get("rsi_1h", 50.0) if cand_info else 50.0)
-            rsi_4h = calculate_rsi([c["close"] for c in c4h]) if c4h else float(cand_info.get("rsi_4h", 50.0) if cand_info else 50.0)
-            atr_1h = calculate_atr(c1h, 14) if c1h else (curr_price * (float(cand_info.get("atr_1h_pct", 1.5)) / 100.0) if cand_info and cand_info.get("atr_1h_pct") else curr_price * 0.015)
-            ema21_1h = calculate_ema([c["close"] for c in c1h], 21) if c1h else float(cand_info.get("ema21_1h", curr_price) if cand_info else curr_price)
+            vol_m = float(cand_info["v_m"])
+            funding = float(cand_info["fr"])
+            chg = float(cand_info["c"])
+            book_ratio = float(cand_info["book_ratio"])
+            whale_ls = float(cand_info["whale_ls_ratio"])
+            hi_24h = float(cand_info.get("hi") or 0.0)
+            lo_24h = float(cand_info.get("lo") or 0.0)
+            failed_breakdown = bool(cand_info.get("failed_breakdown", False))
+            failed_breakout = bool(cand_info.get("failed_breakout", False))
+            fast_bull_rev = bool(cand_info.get("fast_bull_rev", False))
+            fast_bear_rev = bool(cand_info.get("fast_bear_rev", False))
+            completed_candle_sig = str(cand_info.get("completed_candle_sig", "NEUTRAL"))
+            live_candle_sig = str(cand_info.get("live_candle_sig", "FORMING_NEUTRAL"))
+            cvd_bias = str(cand_info.get("cvd_bias", "UNAVAILABLE"))
 
-            vol_m = cand_info["v_m"] if cand_info else 10.0
-            funding = cand_info["fr"] if cand_info else 0.0
-            chg = cand_info["c"] if cand_info else 0.0
-            book_ratio = cand_info.get("book_ratio", 1.0) if cand_info else 1.0
-            whale_ls = cand_info.get("whale_ls_ratio", 1.0) if cand_info else 1.0
-            hi_24h = float(cand_info.get("hi") or curr_price) if cand_info else curr_price
-            lo_24h = float(cand_info.get("lo") or curr_price) if cand_info else curr_price
-            failed_breakdown = bool(cand_info.get("failed_breakdown", False)) if cand_info else False
-            failed_breakout = bool(cand_info.get("failed_breakout", False)) if cand_info else False
-            fast_bull_rev = bool(cand_info.get("fast_bull_rev", False)) if cand_info else False
-            fast_bear_rev = bool(cand_info.get("fast_bear_rev", False)) if cand_info else False
-            completed_candle_sig = str(cand_info.get("completed_candle_sig", "NEUTRAL")) if cand_info else "NEUTRAL"
-            live_candle_sig = str(cand_info.get("live_candle_sig", "FORMING_NEUTRAL")) if cand_info else "FORMING_NEUTRAL"
-            cvd_bias = str(cand_info.get("cvd_bias", "NEUTRAL")) if cand_info else "NEUTRAL"
-
+            is_scalp = (cand["source"] == "AI_SCALP")
+            strat_mode = "SCALP" if is_scalp else str(cand.get("strategy_mode") or "TREND_MOMENTUM").upper()
             tradfi_asset = is_tradfi_symbol(bridge["ccxt"])
-            quant_score = calculate_objective_quant_score(act, rsi_1h, rsi_4h, btc_regime["regime"], vol_m, funding, chg, btc_24h_pct, book_ratio, is_tradfi=tradfi_asset)
+
+            quant_score = calculate_objective_quant_score(
+                act, rsi_1h, rsi_4h, btc_regime["regime"], vol_m, funding, chg,
+                btc_24h_pct, book_ratio, is_tradfi=tradfi_asset,
+                strat_mode=strat_mode, is_scalp=is_scalp, cand_telemetry=cand_info
+            )
             # Hard Quantitative Safety Veto: Never allow AI confidence to override a failed quant safety check (< 0.50)
             if quant_score < 0.50:
-                log_event("INFO", "QUANT_VETO", f"Rejected {act} on {sym}: Objective quant score {quant_score:.2f} failed safety gate (RSI 1H: {rsi_1h:.1f}, BTC 24h: {btc_24h_pct:+.2f}%, Book: {book_ratio}x).")
+                log_event("INFO", "QUANT_VETO", f"Rejected {act} on {sym} [{strat_mode}]: Quant score {quant_score:.2f} failed gate (RSI1H={rsi_1h:.1f}, CVD={cvd_bias}, Book={book_ratio}x).")
                 continue
 
             if cand["source"] in ("WHALE_FLOW", "AI_SCALP"):
@@ -1808,136 +2063,147 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
             if quant_score < CONFIDENCE_THRESHOLD:
                 continue
 
-            is_scalp = (cand["source"] == "AI_SCALP")
-            rel_vol = float(cand_info.get("rel_vol", 1.0) if cand_info else 1.0)
-            chg_15m = float(cand_info.get("chg_15m_pct", 0.0) if cand_info else 0.0)
-            atr_pct = float(cand_info.get("atr_1h_pct", 1.5) if cand_info else 1.5)
-            vwap_val = float(cand_info.get("vwap", curr_price) if cand_info else curr_price)
+            rel_vol = float(cand_info.get("rel_vol") or 0.0)
+            chg_15m = float(cand_info.get("chg_15m_pct") or 0.0)
+            atr_pct = float(cand_info.get("atr_1h_pct") or 0.0)
+            spread_pct = float(cand_info.get("spread_pct") or 0.0)
+            vwap_val = float(cand_info.get("vwap") or curr_price)
+            ema9_val = float(cand_info.get("ema9") or curr_price)
 
-            # Strict Trend, Orderbook, CVD, 24h Range Room & Real-Time Candle Protection Gate (Enforced on ALL trades):
+            # Mode-Separated Alignment & Microstructure Gates (Real Data Only)
+            is_sweep_mode = (strat_mode == "SWEEP_REVERSION")
+            is_strong_trend = (adx_1h >= 25.0 and rel_vol >= 1.25)
+
             if act == "LONG":
-                min_book_long = 1.15 if is_scalp else 0.95
-                cvd_veto_long = (cvd_bias == "NEGATIVE")
-                near_24h_top = bool(hi_24h > 0 and curr_price >= hi_24h * 0.992)
-                ema_overextended_long = bool(curr_price > (ema21_1h * 1.012))
-                scalp_chasing_long = bool(is_scalp and (chg_15m > 0.85 or (vwap_val > 0 and curr_price > vwap_val * 1.008)))
-                chop_filter = bool(is_scalp and (rel_vol < 0.75 or atr_pct < 0.45))
-                htf_rsi_fail_long = bool(not is_scalp and rsi_4h < 44.0)
-                whale_crowded_long = bool(not tradfi_asset and whale_ls > 2.8 and btc_24h_pct < 0.5)
-                adx_range_veto = bool(is_scalp and float(btc_regime.get("adx") or 18.0) < 12.0 and btc_24h_pct < 0.0 and not failed_breakdown)
-                btc_veto_long = (not tradfi_asset and btc_24h_pct < -1.20)
-                candle_veto_long = (failed_breakout or fast_bear_rev or live_candle_sig == "LIVE_BEARISH_EXPANSION" or not new_long_allowed)
-
-                if (curr_price < (ema21_1h * 0.992) or rsi_1h < 44.0 or rsi_1h > 63.0 or 
-                    book_ratio < min_book_long or cvd_veto_long or btc_veto_long or near_24h_top or 
-                    candle_veto_long or ema_overextended_long or scalp_chasing_long or chop_filter or 
-                    htf_rsi_fail_long or whale_crowded_long or adx_range_veto):
-                    
-                    if near_24h_top:
-                        l_reason = f"Near 24h Top (<0.8% room to high ${hi_24h:.4f})"
-                    elif ema_overextended_long:
-                        l_reason = f"EMA21 Overextended (+{(curr_price-ema21_1h)/ema21_1h*100:+.2f}% > +1.2%)"
-                    elif scalp_chasing_long:
-                        l_reason = f"Scalp Chasing Spike (15m: {chg_15m:+.2f}%, vs VWAP: +{(curr_price-vwap_val)/vwap_val*100:+.2f}%)"
-                    elif chop_filter:
-                        l_reason = f"Dead Chop (RelVol: {rel_vol:.2f}x < 0.75x or ATR: {atr_pct:.2f}% < 0.45%)"
-                    elif htf_rsi_fail_long:
-                        l_reason = f"4H RSI Weakness ({rsi_4h:.1f} < 44.0)"
-                    elif whale_crowded_long:
-                        l_reason = f"Whale Long Crowding Trap (L/S: {whale_ls:.2f}x > 2.8x)"
-                    elif adx_range_veto:
-                        l_reason = f"Dead Chop ADX ({btc_regime.get('adx')} < 12.0 in red BTC)"
-                    elif candle_veto_long:
-                        l_reason = "Failed Breakout / Live Bearish Reversal"
-                    elif cvd_veto_long:
-                        l_reason = "Negative CVD Conflict"
-                    else:
-                        l_reason = "Failed alignment"
-
-                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: {l_reason} (Price ${curr_price:.4f} vs EMA21 ${ema21_1h:.4f}, 24h High ${hi_24h:.4f}, RSI {rsi_1h:.1f}, Book {book_ratio}x, CVD {cvd_bias}, Candle {completed_candle_sig}/{live_candle_sig}).")
+                if cvd_bias in ("NEGATIVE", "UNAVAILABLE"):
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: CVD {cvd_bias}.")
                     continue
+                if spread_pct > (0.10 if is_scalp else 0.15):
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Spread {spread_pct:.3f}% too wide.")
+                    continue
+                if not new_long_allowed or failed_breakout or fast_bear_rev or live_candle_sig == "LIVE_BEARISH_EXPANSION":
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Failed Breakout / Live Bearish Reversal.")
+                    continue
+                if not tradfi_asset and btc_24h_pct < (-1.50 if is_scalp else -1.20):
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Bearish BTC {btc_24h_pct:+.2f}%.")
+                    continue
+                if not tradfi_asset and whale_ls > 2.8 and btc_24h_pct < 0.5:
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Whale Long Crowding Trap ({whale_ls:.2f}x).")
+                    continue
+
+                if is_scalp:
+                    if rel_vol < 0.80 or atr_pct < 0.45:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Dead Chop (RelVol={rel_vol:.2f}x, ATR={atr_pct:.2f}%).")
+                        continue
+                    if chg_15m > 1.25:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Chasing 15m spike ({chg_15m:+.2f}%).")
+                        continue
+                    if not (curr_price >= vwap_val or curr_price >= ema9_val or fast_bull_rev or failed_breakdown):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Below VWAP/EMA9 without reversal.")
+                        continue
+                    if book_ratio < 0.90:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Weak orderbook ({book_ratio}x < 0.90x).")
+                        continue
+                elif is_sweep_mode:
+                    if rsi_1h > 54.0 or not (failed_breakdown or fast_bull_rev or "REJECTION" in completed_candle_sig):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG sweep on {sym}: Missing sweep/rejection confirmation (RSI={rsi_1h:.1f}).")
+                        continue
+                    if book_ratio < 0.72:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG sweep on {sym}: Heavy ask wall ({book_ratio}x).")
+                        continue
+                else:  # TREND_MOMENTUM Swing
+                    near_24h_top = bool(hi_24h > 0 and curr_price >= hi_24h * 0.992)
+                    if near_24h_top and not (is_strong_trend and cvd_bias == "POSITIVE"):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Near 24h Top (${hi_24h:.4f}) without ADX>=25 breakout volume.")
+                        continue
+                    if curr_price < (ema21_1h * 0.992) or curr_price > (ema21_1h * 1.018):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Price outside EMA21 band ({(curr_price-ema21_1h)/ema21_1h*100:+.2f}%).")
+                        continue
+                    if rsi_1h < 44.0 or rsi_1h > 66.0 or rsi_4h < 44.0 or book_ratio < 0.85:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Trend RSI/Book gate (RSI1H={rsi_1h:.1f}, RSI4H={rsi_4h:.1f}, Book={book_ratio}x).")
+                        continue
+
             elif act == "SHORT":
-                max_book_short = 0.88 if is_scalp else 1.05
-                cvd_veto_short = (cvd_bias == "POSITIVE")
-                near_24h_bottom = bool(lo_24h > 0 and curr_price <= lo_24h * 1.010)
-                ema_overextended_short = bool(curr_price < (ema21_1h * 0.988))
-                scalp_chasing_short = bool(is_scalp and (chg_15m < -0.85 or (vwap_val > 0 and curr_price < vwap_val * 0.992)))
-                chop_filter = bool(is_scalp and (rel_vol < 0.75 or atr_pct < 0.45))
-                htf_rsi_fail_short = bool(not is_scalp and rsi_4h > 58.0)
-                whale_long_wall = (whale_ls >= 2.5)
-                adx_range_veto_short = bool(is_scalp and float(btc_regime.get("adx") or 18.0) < 12.0 and btc_24h_pct > 0.0 and not failed_breakout)
-                btc_veto_short = (not tradfi_asset and btc_24h_pct > 1.80)
-                candle_veto_short = (failed_breakdown or fast_bull_rev or live_candle_sig == "LIVE_BULLISH_EXPANSION" or not new_short_allowed)
-
-                if (curr_price > (ema21_1h * 1.008) or rsi_1h > 57.0 or rsi_1h < 41.0 or 
-                    book_ratio > max_book_short or cvd_veto_short or btc_veto_short or near_24h_bottom or 
-                    whale_long_wall or candle_veto_short or ema_overextended_short or scalp_chasing_short or 
-                    chop_filter or htf_rsi_fail_short or adx_range_veto_short):
-
-                    if near_24h_bottom:
-                        reason = f"Near 24h Low (<1.0% room to low ${lo_24h:.4f})"
-                    elif ema_overextended_short:
-                        reason = f"EMA21 Overextended ({(curr_price-ema21_1h)/ema21_1h*100:+.2f}% < -1.2%)"
-                    elif scalp_chasing_short:
-                        reason = f"Scalp Chasing Dump (15m: {chg_15m:+.2f}%, vs VWAP: {(curr_price-vwap_val)/vwap_val*100:+.2f}%)"
-                    elif chop_filter:
-                        reason = f"Dead Chop (RelVol: {rel_vol:.2f}x < 0.75x or ATR: {atr_pct:.2f}% < 0.45%)"
-                    elif htf_rsi_fail_short:
-                        reason = f"4H RSI Strength ({rsi_4h:.1f} > 58.0)"
-                    elif whale_long_wall:
-                        reason = f"Whale Long Defense (L/S >= 2.5: {whale_ls:.2f}x)"
-                    elif adx_range_veto_short:
-                        reason = f"Dead Chop ADX ({btc_regime.get('adx')} < 12.0 in green BTC)"
-                    elif candle_veto_short:
-                        reason = "Failed Breakdown / Fast Bullish Reversal"
-                    elif cvd_veto_short:
-                        reason = "Positive CVD Conflict"
-                    else:
-                        reason = "Failed Alignment"
-
-                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: {reason} (Price ${curr_price:.4f} vs 24h Low ${lo_24h:.4f}, RSI {rsi_1h:.1f}, Whale L/S {whale_ls:.2f}x, Book {book_ratio}x, CVD {cvd_bias}, Candle {completed_candle_sig}/{live_candle_sig}).")
+                if cvd_bias in ("POSITIVE", "UNAVAILABLE"):
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: CVD {cvd_bias}.")
+                    continue
+                if spread_pct > (0.10 if is_scalp else 0.15):
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Spread {spread_pct:.3f}% too wide.")
+                    continue
+                if not new_short_allowed or failed_breakdown or fast_bull_rev or live_candle_sig == "LIVE_BULLISH_EXPANSION":
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Failed Breakdown / Fast Bullish Reversal.")
+                    continue
+                if not tradfi_asset and btc_24h_pct > (1.80 if not is_scalp else 1.50):
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Strong Bullish BTC {btc_24h_pct:+.2f}%.")
+                    continue
+                if whale_ls >= 2.5:
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Whale Long Defense ({whale_ls:.2f}x >= 2.5x).")
                     continue
 
-            levels = calculate_deterministic_trade_levels(curr_price, atr_1h, act, ema21_1h, cand["strategy_mode"], change_24h=chg, is_scalp=is_scalp)
-            
-            # Dynamic Position Sizing used to compute EXPECTED CASH PROFIT
+                if is_scalp:
+                    if rel_vol < 0.80 or atr_pct < 0.45:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Dead Chop (RelVol={rel_vol:.2f}x, ATR={atr_pct:.2f}%).")
+                        continue
+                    if chg_15m < -1.25:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Chasing 15m dump ({chg_15m:+.2f}%).")
+                        continue
+                    if not (curr_price <= vwap_val or curr_price <= ema9_val or fast_bear_rev or failed_breakout):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Above VWAP/EMA9 without bearish reversal.")
+                        continue
+                    if book_ratio > 1.12:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Strong bid support ({book_ratio}x > 1.12x).")
+                        continue
+                elif is_sweep_mode:
+                    if rsi_1h < 46.0 or not (failed_breakout or fast_bear_rev or "REJECTION" in completed_candle_sig):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT sweep on {sym}: Missing sweep/rejection confirmation (RSI={rsi_1h:.1f}).")
+                        continue
+                    if book_ratio > 1.40:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT sweep on {sym}: Heavy bid wall ({book_ratio}x).")
+                        continue
+                else:  # TREND_MOMENTUM Swing
+                    near_24h_bottom = bool(lo_24h > 0 and curr_price <= lo_24h * 1.010)
+                    if near_24h_bottom and not (is_strong_trend and cvd_bias == "NEGATIVE"):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Near 24h Low (${lo_24h:.4f}) without ADX>=25 breakdown volume.")
+                        continue
+                    if curr_price > (ema21_1h * 1.008) or curr_price < (ema21_1h * 0.982):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Price outside EMA21 band ({(curr_price-ema21_1h)/ema21_1h*100:+.2f}%).")
+                        continue
+                    if rsi_1h < 39.0 or rsi_1h > 58.0 or rsi_4h > 58.0 or book_ratio > 1.15:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Trend RSI/Book gate (RSI1H={rsi_1h:.1f}, RSI4H={rsi_4h:.1f}, Book={book_ratio}x).")
+                        continue
+
+            levels = calculate_deterministic_trade_levels(curr_price, atr_1h, act, ema21_1h, strat_mode, change_24h=chg, is_scalp=is_scalp)
             pos_size_calc = calculate_dynamic_position_size(quant_score, levels["risk_pct"], balance=account_balance, is_scalp=is_scalp)
 
-            # Expected Profit Index formula: EV% = (Prob * Gain_TP1) - ((1 - Prob) * Risk)
+            # Fee & Spread-Adjusted Expected Value (%):
+            # Blended target win % across 30% TP1 + 35% TP2 + 35% TP1-conservative (partial trail), minus round-trip fee + spread
             gain_tp1_pct = abs(levels["t1"] - levels["entry"]) / levels["entry"] * 100.0 if levels["entry"] > 0 else 0.0
-            risk_pct = levels["risk_pct"]
-            ev_pct = (quant_score * gain_tp1_pct) - ((1.0 - quant_score) * risk_pct)
+            gain_tp2_pct = abs(levels["t2"] - levels["entry"]) / levels["entry"] * 100.0 if levels["entry"] > 0 else 0.0
+            blended_win_pct = (0.65 * gain_tp1_pct) + (0.35 * gain_tp2_pct)
+            total_friction_pct = ROUND_TRIP_FEE_PCT + spread_pct
+            net_win_pct = blended_win_pct - total_friction_pct
+            net_loss_pct = levels["risk_pct"] + total_friction_pct
+            ev_pct = (quant_score * net_win_pct) - ((1.0 - quant_score) * net_loss_pct)
+
+            if ev_pct <= 0.05:
+                log_event("INFO", "EV_GATE", f"Rejected {act} on {sym}: Net EV after fees/spread too low ({ev_pct:+.3f}%).")
+                continue
+
             expected_cash_profit = pos_size_calc * (ev_pct / 100.0)
 
-            # Fair ranking between divided Scalp and Swing modes
-            if is_scalp:
-                profit_index = (expected_cash_profit * 1.15) + 3.0
-            else:
-                profit_index = expected_cash_profit + (5.0 if ((act == "LONG" and rsi_4h >= 48.0) or (act == "SHORT" and rsi_4h <= 52.0)) else 0.0)
+            # Normalized Profit Index (EV%-driven with proportional confluence bonuses, not raw $ mixed with +8 constants)
+            profit_index = ev_pct * 10.0
 
-            # Confluence Bonuses: Confluence between Whale, Macro, & Scalp AI
             if any(other["symbol"] == sym and other["source"] != cand["source"] for other in raw_candidates):
-                profit_index += 8.0
-
-            # Order book ratio imbalance bonus
-            if (act == "SHORT" and book_ratio < 0.70) or (act == "LONG" and book_ratio > 1.30):
-                profit_index += 6.0
-
-            # Real-Time Completed Candle & CVD Momentum Bonus
-            if act == "LONG" and completed_candle_sig in ("BULLISH_ACCELERATION", "BULLISH_CONTINUATION") and cvd_bias == "POSITIVE":
-                profit_index += 7.0
-            elif act == "SHORT" and completed_candle_sig in ("BEARISH_ACCELERATION", "BEARISH_CONTINUATION") and cvd_bias == "NEGATIVE":
-                profit_index += 7.0
-
-            # Sweet-Spot Rollover / Pullback Confluence:
-            if (act == "SHORT" and 44.0 <= rsi_1h <= 54.0) or (act == "LONG" and 46.0 <= rsi_1h <= 56.0):
-                profit_index += 8.0
-
-            # Balanced Institutional Flow Bonus (Whale L/S between 0.8 and 2.2, avoiding whale defense traps):
-            if (act == "SHORT" and 0.8 <= whale_ls <= 2.2 and (tradfi_asset or btc_24h_pct < -0.4)):
-                profit_index += 6.0
-            elif (act == "LONG" and 1.1 <= whale_ls <= 2.2 and (tradfi_asset or btc_24h_pct > 0.4)):
-                profit_index += 6.0
+                profit_index += 1.5
+            if (act == "SHORT" and book_ratio < 0.75) or (act == "LONG" and book_ratio > 1.25):
+                profit_index += 1.0
+            if act == "LONG" and completed_candle_sig in ("BULLISH_ACCELERATION", "BULLISH_CONTINUATION", "FAILED_BREAKDOWN") and cvd_bias == "POSITIVE":
+                profit_index += 1.2
+            elif act == "SHORT" and completed_candle_sig in ("BEARISH_ACCELERATION", "BEARISH_CONTINUATION", "FAILED_BREAKOUT") and cvd_bias == "NEGATIVE":
+                profit_index += 1.2
+            if rel_vol >= 1.35:
+                profit_index += 0.8
 
             processed_candidates.append({
                 "cand": cand,
@@ -2052,9 +2318,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
 
                 # Recalculate SL/TP brackets relative to actual_fill_price so slippage never distorts risk/reward
                 fill_risk_dist = actual_fill_price * (levels["risk_pct"] / 100.0)
-                tp1_m = levels.get("tp1_mult", 1.1 if is_scalp else 1.3)
-                tp2_m = levels.get("tp2_mult", 2.0 if is_scalp else 2.2)
-                tp3_m = levels.get("tp3_mult", 3.2 if is_scalp else 3.5)
+                tp1_m = levels.get("tp1_mult", 1.4 if is_scalp else 1.3)
+                tp2_m = levels.get("tp2_mult", 2.2)
+                tp3_m = levels.get("tp3_mult", 3.4 if is_scalp else 3.5)
                 if act == "LONG":
                     levels["sl"] = round(actual_fill_price - fill_risk_dist, 6)
                     levels["t1"] = round(actual_fill_price + (tp1_m * fill_risk_dist), 6)
@@ -2076,28 +2342,28 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 binance_tp2_id = brackets["tp2_id"]
                 binance_tp3_id = brackets["tp3_id"]
             else:
-                # Place Resting Limit Order on Binance AND immediately put up conditional SL & TP brackets
+                # Place Resting Limit Order on Binance; attach TP/SL brackets immediately ONLY if limit fills on matching engine
+                # (Sentinel attaches brackets automatically the instant a pending Stage 0 limit order fills, preventing -2022 reduceOnly errors)
                 executed_qty = format_order_quantity(sym, pos_size_usd, levels["entry"])
                 if TRADING_MODE in ("LIVE", "TESTNET"):
                     binance_order_id = await asyncio.to_thread(place_binance_entry_limit, sym, act, pos_size_usd, levels["entry"], target_leverage)
                     if not binance_order_id:
                         log_event("WARN", "PROFIT_ENGINE", f"Limit entry failed on {sym}. Skipping watchlist insertion.")
                         continue
-                    # Check if limit order filled immediately on matching engine
                     pos_check = await asyncio.to_thread(fetch_live_binance_position, sym)
                     if pos_check.get("ok") and float(pos_check.get("contracts") or 0.0) > 0:
                         init_stage = 1
                         executed_qty = float(pos_check["contracts"])
                         if float(pos_check.get("entryPrice") or 0.0) > 0:
                             actual_fill_price = float(pos_check["entryPrice"])
-                    brackets = await asyncio.to_thread(
-                        place_binance_tp_sl_brackets,
-                        sym, act, executed_qty, levels["sl"], levels["t1"], levels["t2"], levels["t3"]
-                    )
-                    binance_sl_id = brackets["sl_id"]
-                    binance_tp1_id = brackets["tp1_id"]
-                    binance_tp2_id = brackets["tp2_id"]
-                    binance_tp3_id = brackets["tp3_id"]
+                        brackets = await asyncio.to_thread(
+                            place_binance_tp_sl_brackets,
+                            sym, act, executed_qty, levels["sl"], levels["t1"], levels["t2"], levels["t3"]
+                        )
+                        binance_sl_id = brackets["sl_id"]
+                        binance_tp1_id = brackets["tp1_id"]
+                        binance_tp2_id = brackets["tp2_id"]
+                        binance_tp3_id = brackets["tp3_id"]
 
             upsert_watched_signal(
                 sym, act, actual_fill_price, levels["sl"],
@@ -2184,9 +2450,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 f"📊 <b>UNIFIED EVALUATION REPORT</b>\n\n"
                 f"• <b>Account Balance:</b> <code>${account_balance:.2f} USD</code> ({capital_info.get('mode', TRADING_MODE)})\n"
                 f"• <b>BTC Context:</b> <code>{btc_regime['regime']}</code> (ADX: {btc_regime['adx']}, 24h: {btc_24h_pct:+.2f}%)\n"
-                f"• <b>Macro Verdict:</b> <i>{html.escape(macro_decision.get('macro_verdict', 'Stand aside'))}</i>\n"
-                f"• <b>Whale Verdict:</b> <i>{html.escape(whale_decision.get('whale_verdict', 'No anomalies'))}</i>\n"
-                f"• <b>Scalp Verdict:</b> <i>{html.escape(scalp_decision.get('scalp_verdict', 'No scalp triggers'))}</i>\n"
+                f"• <b>Macro Verdict:</b> <i>{html.escape(str(macro_decision.get('macro_verdict') or 'Stand aside'))}</i>\n"
+                f"• <b>Whale Verdict:</b> <i>{html.escape(str(whale_decision.get('whale_verdict') or 'No anomalies'))}</i>\n"
+                f"• <b>Scalp Verdict:</b> <i>{html.escape(str(scalp_decision.get('scalp_verdict') or 'No scalp triggers'))}</i>\n"
                 f"• <b>Action:</b> ⚪ No setups passed the profit expectancy gate."
             )
             try:
@@ -2440,7 +2706,7 @@ async def addwatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         t3 = levels["t3"]
 
     cap_info = fetch_current_account_capital()
-    pos_size_usd = calculate_dynamic_position_size(0.85, abs(entry - sl) / entry * 100.0 if entry > 0 else 1.2, balance=cap_info.get("total", 10000.0))
+    pos_size_usd = calculate_dynamic_position_size(0.85, abs(entry - sl) / entry * 100.0 if entry > 0 else 1.2, balance=float(cap_info.get("total") or 0.0))
     exec_qty = format_order_quantity(sym, pos_size_usd, entry)
     entry_oid = ""
     sl_id = ""
@@ -2455,17 +2721,33 @@ async def addwatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             init_stage = 1
             m_res = await asyncio.to_thread(place_binance_market_entry, sym, direction, pos_size_usd, DEFAULT_LEVERAGE)
             entry_oid = m_res.get("id", "")
-            if float(m_res.get("filled", 0.0)) > 0:
-                exec_qty = float(m_res["filled"])
+            if float(m_res.get("filled", 0.0)) <= 0:
+                await update.message.reply_text(f"❌ Market entry failed on <code>{sym}</code>. Watchlist not modified.", parse_mode="HTML")
+                return
+            exec_qty = float(m_res["filled"])
             if float(m_res.get("price", 0.0)) > 0:
                 entry = float(m_res["price"])
+            brackets = await asyncio.to_thread(place_binance_tp_sl_brackets, sym, direction, exec_qty, sl, t1, t2, t3)
+            sl_id = brackets["sl_id"]
+            tp1_id = brackets["tp1_id"]
+            tp2_id = brackets["tp2_id"]
+            tp3_id = brackets["tp3_id"]
         else:
             entry_oid = await asyncio.to_thread(place_binance_entry_limit, sym, direction, pos_size_usd, entry, DEFAULT_LEVERAGE)
-        brackets = await asyncio.to_thread(place_binance_tp_sl_brackets, sym, direction, exec_qty, sl, t1, t2, t3)
-        sl_id = brackets["sl_id"]
-        tp1_id = brackets["tp1_id"]
-        tp2_id = brackets["tp2_id"]
-        tp3_id = brackets["tp3_id"]
+            if not entry_oid:
+                await update.message.reply_text(f"❌ Limit entry placement failed on <code>{sym}</code>.", parse_mode="HTML")
+                return
+            pos_check = await asyncio.to_thread(fetch_live_binance_position, sym)
+            if pos_check.get("ok") and float(pos_check.get("contracts") or 0.0) > 0:
+                init_stage = 1
+                exec_qty = float(pos_check["contracts"])
+                if float(pos_check.get("entryPrice") or 0.0) > 0:
+                    entry = float(pos_check["entryPrice"])
+                brackets = await asyncio.to_thread(place_binance_tp_sl_brackets, sym, direction, exec_qty, sl, t1, t2, t3)
+                sl_id = brackets["sl_id"]
+                tp1_id = brackets["tp1_id"]
+                tp2_id = brackets["tp2_id"]
+                tp3_id = brackets["tp3_id"]
 
     upsert_watched_signal(
         sym, direction, entry, sl, t1, t2, t3, atr_1h, pos_size_usd,
@@ -2516,11 +2798,11 @@ async def enter_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await asyncio.to_thread(cancel_binance_order, row["symbol"], old_entry_id)
             lev = int(row["leverage"] or DEFAULT_LEVERAGE)
             m_res = await asyncio.to_thread(place_binance_market_entry, row["symbol"], row["action"], pos_size, lev)
-            if float(m_res.get("filled", 0.0)) > 0:
-                exec_qty = float(m_res["filled"])
-                curr_price = float(m_res.get("price") or curr_price)
-            else:
-                exec_qty = format_order_quantity(row["symbol"], pos_size, curr_price)
+            if float(m_res.get("filled", 0.0)) <= 0:
+                await update.message.reply_text(f"❌ Market entry failed on <code>{row['symbol']}</code>. Position not activated.", parse_mode="HTML")
+                return
+            exec_qty = float(m_res["filled"])
+            curr_price = float(m_res.get("price") or curr_price)
             levels = calculate_deterministic_trade_levels(curr_price, atr_1h, row["action"], curr_price, "TREND_MOMENTUM")
             brackets = await asyncio.to_thread(
                 place_binance_tp_sl_brackets,
