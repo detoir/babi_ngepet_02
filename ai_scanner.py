@@ -1012,43 +1012,14 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
         for m in market_universe[:25]
     ]
 
-    adx_val = float(btc_regime.get("adx") or 0.0)
-    regime_str = btc_regime.get("regime", "RANGING")
+    is_weekend = is_weekend_regime()
 
     cap_total = capital_info.get("total", 0.0) if capital_info else 0.0
     cap_free = capital_info.get("free", 0.0) if capital_info else 0.0
     cap_mode = capital_info.get("mode", TRADING_MODE) if capital_info else TRADING_MODE
 
-    weekend_clause = ""
-    if is_weekend_regime():
-        weekend_clause = """
-        [WEEKEND REGIME ACTIVE: CME CLOSED & LOW INSTITUTIONAL VOLUME]
-        - Prioritize SWEEP_REVERSION setups at clear range extremes (`failed_breakdown`/`failed_breakout` or rejection wicks), or TREND_MOMENTUM ONLY when `adx_1h >= 25` and `cvd_bias` confirms.
-        """
-
-    macro_alert = ""
-    if btc_24h_pct <= -0.8:
-        macro_alert = (
-            f"\n        [BEARISH 24H MACRO CONTEXT: BTC 24H ({btc_24h_pct:+.2f}%)]\n"
-            "        - Higher-timeframe BTC 24h bias is bearish, BUT check 1H/15m price action and `failed_breakdown` before shorting crypto pairs.\n"
-            "        - If immediate candle momentum has flipped bullish (`failed_breakdown`=true), DO NOT force blind shorts.\n        "
-        )
-
-    sideways_clause = ""
-    if regime_str == "RANGING" or (adx_val > 0 and adx_val < 22.0):
-        sideways_clause = """
-        [SIDEWAYS / RANGE MARKET REGIME ACTIVE]
-        - Market is range-bound (ADX < 22).
-        - Avoid chasing mid-range chop; select clean SWEEP_REVERSION swing setups near range extremes (`failed_breakdown` / `failed_breakout` + rejection) or return HOLD.
-        """
-
-    active_pos_section = "No active positions currently."
-    if active_positions:
-        active_pos_section = json.dumps(active_positions)
-
-    pending_watch_section = "No pending limit orders on watchlist."
-    if pending_watchlist:
-        pending_watch_section = json.dumps(pending_watchlist)
+    active_pos_section = json.dumps(active_positions) if active_positions else "No active positions currently."
+    pending_watch_section = json.dumps(pending_watchlist) if pending_watchlist else "No pending limit orders on watchlist."
 
     prompt = (
         f"\n    You are the Chief Macro Regime & SWING Strategist for {BOT_NAME}.\n"
@@ -1111,15 +1082,23 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
        4. Market regime & directional permissions (`new_long_allowed`, `new_short_allowed`)
        5. 0 to 2 A+ SWING opportunities grounded in 1H/4H telemetry
 
+    6. CONDITIONAL REGIME & MACRO DIRECTIVES (EVALUATE AGAINST SUPPLIED CONTEXT BELOW):
+       - IF `is_weekend_regime == true` (CME CLOSED & LOW INSTITUTIONAL VOLUME):
+         * Prioritize `SWEEP_REVERSION` setups at clear range extremes (`failed_breakdown`/`failed_breakout` or rejection wicks), or `TREND_MOMENTUM` ONLY when `adx_1h >= 25` and `cvd_bias` confirms.
+       - IF `BTC 24h Change <= -0.8%` (BEARISH 24H MACRO CONTEXT):
+         * Higher-timeframe BTC 24h bias is bearish, BUT check 1H/15m price action and `failed_breakdown` before shorting crypto pairs.
+         * If immediate candle momentum has flipped bullish (`failed_breakdown == true`), DO NOT force blind shorts.
+       - IF BTC `regime == "RANGING"` OR `adx < 22.0` (SIDEWAYS / RANGE MARKET REGIME):
+         * Market is range-bound (ADX < 22).
+         * Avoid chasing mid-range chop; select clean `SWEEP_REVERSION` swing setups near range extremes (`failed_breakdown` / `failed_breakout` + rejection) or return `HOLD`.
+
     [CURRENT ACCOUNT CAPITAL & MARGIN CAPACITY]
 """
         + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD | Mode: {cap_mode}\n\n"
         + "    [PREVIOUS REGIME & BTC MULTI-TIMEFRAME CONTEXT]\n"
         + f"    • Previous Cycle Regime: {previous_regime}\n"
-        + f"    • BTC Technical Summary: {json.dumps(btc_regime)} | BTC 24h Change: {btc_24h_pct:+.2f}%\n"
-        + f"    {macro_alert}\n"
-        + f"    {sideways_clause}\n"
-        + f"    {weekend_clause}\n\n"
+        + f"    • Weekend Regime (`is_weekend_regime`): {is_weekend}\n"
+        + f"    • BTC Technical Summary: {json.dumps(btc_regime)} | BTC 24h Change: {btc_24h_pct:+.2f}%\n\n"
         + f"    {live_news}\n\n"
         + "    [ACTIVE POSITIONS - DEFENSE & REVERSAL AUDIT]\n"
         + "    Format: [symbol, action, trade_speed, entry, curr_price, pnl_pct, peak_gain_pct, pullback_from_peak]\n"
@@ -1205,17 +1184,8 @@ def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict
     cap_total = capital_info.get("total", 0.0) if capital_info else 0.0
     cap_free = capital_info.get("free", 0.0) if capital_info else 0.0
 
-    downside_bias = ""
-    if btc_24h_pct <= -0.8:
-        downside_bias = "[ALERT: BEARISH PRESSURE] Target LIQUIDATION FLUSH SHORTS where retail/whale longs are trapped."
-
-    active_pos_section = "No active positions currently."
-    if active_positions:
-        active_pos_section = json.dumps(active_positions)
-
-    pending_watch_section = "No pending limit orders on watchlist."
-    if pending_watchlist:
-        pending_watch_section = json.dumps(pending_watchlist)
+    active_pos_section = json.dumps(active_positions) if active_positions else "No active positions currently."
+    pending_watch_section = json.dumps(pending_watchlist) if pending_watchlist else "No pending limit orders on watchlist."
 
     prompt = (
         f"\n    You are the Senior Institutional Order Flow Specialist & Risk Defender for {BOT_NAME}.\n"
@@ -1228,8 +1198,7 @@ def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict
 """
         + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD\n\n"
         + "    [BTC MACRO ANCHOR]\n"
-        + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n"
-        + f"    {downside_bias}\n\n"
+        + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n\n"
         + f"    [ACTIVE POSITIONS - WHALE REVERSAL AUDIT]\n    {active_pos_section}\n\n"
         + "    [PENDING WATCHLIST & LIMIT ORDERS AUDIT (Stage 0 - Review for Invalidation)]\n"
         + "    Format: [id, symbol, action, planned_entry, curr_price, dist_to_entry_pct, thesis, pending_mins, order_id]\n"
@@ -1250,6 +1219,8 @@ def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict
        - If an active position has top traders flipping against it or massive order book imbalance against it, recommend HARVEST_NOW or TIGHTEN_SL.
     5. WATCHLIST APPLICABILITY AUDIT:
        - If a pending limit order has order flow or top trader ratios flipping adversely, recommend CANCEL_INVALID to free the slot. Otherwise, recommend KEEP.
+    6. BEARISH BTC PRESSURE RULE:
+       - IF `BTC 24h Change <= -0.8%`: Bearish pressure is active — target LIQUIDATION FLUSH SHORTS where retail/whale longs are trapped (while still obeying Rule 1 above).
 
 """
         + """    Respond ONLY in strict JSON:
@@ -1328,21 +1299,6 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
     scan_mins = max(1, int(SCAN_INTERVAL_SECONDS // 60))
     min_scalp_prob = int(max(SCALP_MIN_PROBABILITY, 75.0))
 
-    btc_market_bias = ""
-    if btc_24h_pct < -0.4:
-        btc_market_bias = (
-            f"\n    [CRITICAL MARKET REGIME DIRECTIVE: BEARISH / RED BTC ({btc_24h_pct:+.2f}%)]\n"
-            f"    - Bitcoin is currently red ({btc_24h_pct:+.2f}%).\n"
-            '    - NEVER propose LONG scalps on falling CRYPTO altcoins (bid walls in red tape can be spoofed exit liquidity).\n'
-            '    - Prioritize SHORT scalps ONLY when `cvd_bias == "NEGATIVE"` or (`cvd_bias != "POSITIVE"` and `book_ratio <= 0.90`).\n    '
-        )
-    elif btc_24h_pct > 0.8:
-        btc_market_bias = (
-            f"\n    [CRITICAL MARKET REGIME DIRECTIVE: BULLISH / GREEN BTC ({btc_24h_pct:+.2f}%)]\n"
-            f"    - Bitcoin is strong ({btc_24h_pct:+.2f}%).\n"
-            '    - Prioritize LONG scalps ONLY when `cvd_bias == "POSITIVE"` or (`cvd_bias != "NEGATIVE"` and `book_ratio >= 1.12`).\n    '
-        )
-
     prompt = (
         f"\n    You are the Chief Short-Term Microstructure SCALP Specialist for {BOT_NAME}.\n"
         + """
@@ -1367,8 +1323,7 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
 """
         + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD\n\n"
         + "    [BTC MACRO ANCHOR]\n"
-        + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n"
-        + f"    {btc_market_bias}\n\n"
+        + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n\n"
         + "    [SCALP MICROSTRUCTURE UNIVERSE (Top 20 Liquid Perps)]\n"
         + "    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_5m_pct, chg_15m_pct, vwap, ema9, ema20, swing_hi, swing_lo, v_m (vol M$), rel_vol, body_pct, u_wick_pct, l_wick_pct, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, fast_bull_rev, fast_bear_rev, book_ratio, whale_ls_ratio, rsi_1h, ema21_dist_pct, atr_1h_pct, hi (24h high), lo (24h low)\n"
         + f"    {json.dumps(top_scalp_candidates)}\n\n"
@@ -1390,6 +1345,12 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
        - `failed_breakdown == false` AND `fast_bull_rev == false` AND `live_candle_sig != "LIVE_BULLISH_EXPANSION"`
     4. ASSET CLASS AWARENESS:
        - If `asset_class == "TRADFI"`, judge purely by its own microstructure, `cvd_bias`, `book_ratio`, and `rsi_1h` rather than BTC direction.
+    5. CONDITIONAL BTC REGIME SCALP DIRECTIVES (CRYPTO PAIRS — CHECK `BTC 24h Change` ABOVE):
+       - IF `BTC 24h Change < -0.4%` (BEARISH / RED BTC):
+         * NEVER propose LONG scalps on falling CRYPTO altcoins (bid walls in red tape can be spoofed exit liquidity).
+         * Prioritize SHORT scalps ONLY when `cvd_bias == "NEGATIVE"` or (`cvd_bias != "POSITIVE"` and `book_ratio <= 0.90`).
+       - IF `BTC 24h Change > +0.8%` (BULLISH / GREEN BTC):
+         * Prioritize LONG scalps ONLY when `cvd_bias == "POSITIVE"` or (`cvd_bias != "NEGATIVE"` and `book_ratio >= 1.12`).
 
     SCALPING PROBABILITY ASSESSMENT:
 """
