@@ -39,7 +39,7 @@ def fetch_public_ip() -> str:
     return OUTBOUND_IP
 
 def terminate_all_children():
-    for p in processes:
+    for _, p in processes:
         try:
             p.terminate()
             p.wait(timeout=2)
@@ -62,9 +62,11 @@ async def process_supervisor_loop():
 
     # Pre-flight environment check
     tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    ds_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     if not tg_token:
-        print("[SUPERVISOR] ⚠️ WARNING: TELEGRAM_BOT_TOKEN is not set in Environment Variables!")
-        print("[SUPERVISOR] ⚠️ ai_scanner.py will fail to start without a valid Telegram Bot Token.")
+        print("[SUPERVISOR] ⚠️ WARNING: TELEGRAM_BOT_TOKEN is not set in Environment Variables! ai_scanner.py standing by.")
+    if not ds_key:
+        print("[SUPERVISOR] ⚠️ WARNING: DEEPSEEK_API_KEY is not set in Environment Variables! AI scans will return HOLD until set.")
 
     print("[SUPERVISOR] ==========================================")
     print(f"[SUPERVISOR] Public Outbound IP for Binance Whitelist: {OUTBOUND_IP}")
@@ -73,28 +75,28 @@ async def process_supervisor_loop():
 
     try:
         p_sentinel = subprocess.Popen([python_executable, "sentinel.py"])
-        processes.append(p_sentinel)
+        processes.append(("sentinel.py", p_sentinel))
         print("[SUPERVISOR] Started sentinel.py")
     except Exception as e:
         print(f"[SUPERVISOR] Failed to launch sentinel.py: {e}")
 
-    try:
-        p_scanner = subprocess.Popen([python_executable, "ai_scanner.py"])
-        processes.append(p_scanner)
-        print("[SUPERVISOR] Started ai_scanner.py")
-    except Exception as e:
-        print(f"[SUPERVISOR] Failed to launch ai_scanner.py: {e}")
+    if tg_token:
+        try:
+            p_scanner = subprocess.Popen([python_executable, "ai_scanner.py"])
+            processes.append(("ai_scanner.py", p_scanner))
+            print("[SUPERVISOR] Started ai_scanner.py")
+        except Exception as e:
+            print(f"[SUPERVISOR] Failed to launch ai_scanner.py: {e}")
 
     while True:
         await asyncio.sleep(5)
-        for i, p in enumerate(processes):
+        for i, (script_name, p) in enumerate(processes):
             poll = p.poll()
             if poll is not None:
-                script_name = "sentinel.py" if i == 0 else "ai_scanner.py"
                 print(f"[SUPERVISOR] ⚠️ Worker {script_name} exited with code {poll}. Respawning in 5s...")
                 await asyncio.sleep(5)
                 new_p = subprocess.Popen([python_executable, script_name])
-                processes[i] = new_p
+                processes[i] = (script_name, new_p)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -121,7 +123,10 @@ def health():
         "status": "online",
         "bot": "babi_ngepet_01",
         "outbound_ip": OUTBOUND_IP,
-        "active_workers": len([p for p in processes if p.poll() is None])
+        "active_workers": len([p for _, p in processes if p.poll() is None]),
+        "workers": {name: ("running" if p.poll() is None else f"exited({p.poll()})") for name, p in processes},
+        "telegram_configured": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
+        "deepseek_configured": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
     }
 
 @app.get("/ip")
