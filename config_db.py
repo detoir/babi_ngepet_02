@@ -66,20 +66,23 @@ TRADING_MODE = _raw_mode.upper()
 if TRADING_MODE not in ("LIVE", "TESTNET", "SIMULATION"):
     TRADING_MODE = "LIVE"
 POSITION_SIZE_MULTIPLIER = get_env_float("POSITION_SIZE_MULTIPLIER", 2.5)  # Halved margin multiplier (10% margin per slot)
-DEFAULT_LEVERAGE = max(get_env_int("DEFAULT_LEVERAGE", 12), 10)  # 12x leverage so 3-4 trades fit comfortably in $19 margin
-SCALP_LEVERAGE = max(get_env_int("SCALP_LEVERAGE", 12), 12)    # 12x leverage for scalps so 3-4 trades fit in $19 margin
+DEFAULT_LEVERAGE = max(get_env_int("DEFAULT_LEVERAGE", 6), 1)  # 6x swing leverage to prevent correlated account wipeouts
+SCALP_LEVERAGE = max(get_env_int("SCALP_LEVERAGE", 8), 1)    # 8x scalp leverage to balance turnover with controlled drawdown
 SCALP_ENTRY_TYPE = get_env_str("SCALP_ENTRY_TYPE", "MARKET").upper()  # MARKET by default so SL and TP brackets attach immediately on trade send
 TRADE_ENTRY_TYPE = get_env_str("TRADE_ENTRY_TYPE", "MARKET").upper()  # MARKET by default so SL and TP brackets attach immediately on trade send
 MAX_CORRELATED_POSITIONS_PER_SIDE = max(get_env_int("MAX_CORRELATED_POSITIONS_PER_SIDE", 2), 1)  # Cap same-direction exposure to 2 slots to avoid correlated wipeouts
-MAX_CORRELATED_SCALPS_PER_SIDE = max(get_env_int("MAX_CORRELATED_SCALPS_PER_SIDE", 2), 1)  # Cap same-direction scalps to 2 slots
+MAX_CORRELATED_SCALPS_PER_SIDE = max(get_env_int("MAX_CORRELATED_SCALPS_PER_SIDE", 1), 1)  # Cap same-direction scalps to 1 slot to cut correlated drawdown
 MAX_CONCURRENT_SAME_DIRECTION = max(get_env_int("MAX_CONCURRENT_SAME_DIRECTION", 2), 1)
 
 # Risk & Gate Parameters
 MIN_RRR = get_env_float("MIN_RRR", 1.8)
 CONFIDENCE_THRESHOLD = get_env_float("CONFIDENCE_THRESHOLD", 0.70)
 MAX_24H_LOSS_THRESHOLD = get_env_float("MAX_24H_LOSS_THRESHOLD", -25.0)
-MAX_CONCURRENT_POSITIONS = max(get_env_int("MAX_CONCURRENT_POSITIONS", 4), 4)  # Allow 4 concurrent positions
+MAX_CONCURRENT_POSITIONS = max(get_env_int("MAX_CONCURRENT_POSITIONS", 3), 1)  # Cap total concurrent slots at 3 to keep total account leverage controlled
 MAX_DAILY_TRADES = get_env_int("MAX_DAILY_TRADES", 999999)  # Fully uncapped by default
+MAX_SCALP_ATR_1H_PCT = get_env_float("MAX_SCALP_ATR_1H_PCT", 1.80)  # Hard 1H ATR ceiling for scalps (prevents noise stop-outs on capped SL)
+MAX_SWING_ATR_1H_PCT = get_env_float("MAX_SWING_ATR_1H_PCT", 2.20)  # Hard 1H ATR ceiling for swings (ensures SL >= ~0.85x 1H ATR)
+SCAN_UNIVERSE_SIZE = max(get_env_int("SCAN_UNIVERSE_SIZE", 120), 35)  # Scan top 120 unique liquid Binance USD-M perps per cycle
 ACCOUNT_BALANCE_SIMULATED = get_env_float("ACCOUNT_BALANCE_SIM", 10000.0)
 
 # Stagnation & Strategy Flags
@@ -508,7 +511,7 @@ def fetch_current_account_capital() -> dict:
                     if total_bal > 0:
                         conn.execute("INSERT OR REPLACE INTO bot_state (key, value) VALUES ('current_capital_usd', ?)", (str(total_bal),))
                     conn.execute("DELETE FROM bot_state WHERE key = 'binance_auth_error'")
-                return {"total": round(total_bal, 2), "free": round(free_bal, 2), "mode": TRADING_MODE}
+                return {"total": round(total_bal, 2), "free": round(free_bal, 2), "mode": TRADING_MODE, "fetch_ok": True}
     except Exception as e:
         err_s = str(e)
         if "-2015" in err_s:
@@ -526,21 +529,13 @@ def fetch_current_account_capital() -> dict:
             log_event("WARN", "CAPITAL_FETCH", f"Exchange balance fetch error: {e}")
 
     if TRADING_MODE in ("LIVE", "TESTNET"):
-        # Never show "SIMULATION" or $10,000 fake balance when TRADING_MODE is LIVE/TESTNET!
-        cached_live_bal = 30.0
-        try:
-            with get_db_connection() as conn:
-                c = conn.cursor()
-                c.execute("SELECT value FROM bot_state WHERE key = 'current_capital_usd'")
-                row = c.fetchone()
-                if row and float(row["value"]) > 0 and float(row["value"]) != ACCOUNT_BALANCE_SIMULATED:
-                    cached_live_bal = float(row["value"])
-        except Exception:
-            pass
+        # Fail closed at $0.00 when LIVE/TESTNET exchange balance fetch fails — never fabricate $30 or stale capital!
+        log_event("ERROR", "CAPITAL_FETCH", f"Aborting LIVE/TESTNET capital sizing at $0.00 ({auth_err_tag or TRADING_MODE}).")
         return {
-            "total": round(cached_live_bal, 2),
-            "free": round(cached_live_bal * 0.85, 2),
-            "mode": auth_err_tag or TRADING_MODE
+            "total": 0.0,
+            "free": 0.0,
+            "mode": auth_err_tag or TRADING_MODE,
+            "fetch_ok": False
         }
 
     # Simulated mode balance + realized PnL
@@ -551,7 +546,7 @@ def fetch_current_account_capital() -> dict:
         realized_pnl_pct = float(row["total_pnl"] or 0.0)
         sim_balance = ACCOUNT_BALANCE_SIMULATED * (1.0 + (realized_pnl_pct / 100.0))
         conn.execute("INSERT OR REPLACE INTO bot_state (key, value) VALUES ('current_capital_usd', ?)", (str(sim_balance),))
-        return {"total": round(sim_balance, 2), "free": round(sim_balance * 0.8, 2), "mode": "SIMULATION"}
+        return {"total": round(sim_balance, 2), "free": round(sim_balance * 0.8, 2), "mode": "SIMULATION", "fetch_ok": True}
 
 def set_symbol_leverage_and_margin(symbol: str, leverage: int = DEFAULT_LEVERAGE, margin_mode: str = "ISOLATED") -> bool:
     if TRADING_MODE not in ("LIVE", "TESTNET"):
