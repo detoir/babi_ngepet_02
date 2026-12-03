@@ -318,9 +318,9 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                 if is_scalp_trade:
                     speed_badge = "⚡ SCALP SNIPER"
                     tp_display = (
-                        f"   • TP1 (30% Size): <code>${t1:.6f}</code> (+1.1R) {'✅' if new_tp1_id else ''}\n"
-                        f"   • TP2 (35% Size): <code>${t2:.6f}</code> (+2.0R) {'✅' if new_tp2_id else ''}\n"
-                        f"   • TP3 (35% Size): <code>${t3:.6f}</code> (+3.2R) {'✅' if new_tp3_id else ''}"
+                        f"   • TP1 (30% Size): <code>${t1:.6f}</code> (+1.4R) {'✅' if new_tp1_id else ''}\n"
+                        f"   • TP2 (35% Size): <code>${t2:.6f}</code> (+2.2R) {'✅' if new_tp2_id else ''}\n"
+                        f"   • TP3 (35% Size): <code>${t3:.6f}</code> (+3.4R) {'✅' if new_tp3_id else ''}"
                     )
                 else:
                     speed_badge = "🚀 FAST TRADE" if speed_tag == "FAST TRADE" else "⏳ SLOW TRADE"
@@ -511,23 +511,23 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
 
             if is_scalp_trade:
                 regime_label = "⚡ HIGH-SPEED SCALP SNIPER"
-                reversal_min_gain = 1.20      # Allow trade to reach TP1 (+1.1R) before reversal harvest engages
-                reversal_pullback_threshold = 0.50  # Harvest if pullback exceeds 0.50% from peak
+                reversal_min_gain = 1.85      # Let scalps hit TP1 (+1.4R) cleanly before reversal harvest engages
+                reversal_pullback_threshold = 0.75  # Avoid clipping runners on normal micro-retracements
                 stagnation_limit_mins = 90.0
             elif is_weekend:
                 regime_label = "WEEKEND ANOMALY"
-                reversal_min_gain = 1.25
-                reversal_pullback_threshold = 0.55
+                reversal_min_gain = 1.75
+                reversal_pullback_threshold = 0.75
                 stagnation_limit_mins = 90.0
             elif is_sideways:
                 regime_label = "SIDEWAYS CHOP"
-                reversal_min_gain = 1.30
-                reversal_pullback_threshold = 0.60
+                reversal_min_gain = 1.90
+                reversal_pullback_threshold = 0.85
                 stagnation_limit_mins = 120.0
             else:
                 regime_label = "TRENDING MOMENTUM"
-                reversal_min_gain = 1.50
-                reversal_pullback_threshold = 0.70
+                reversal_min_gain = 2.40      # Give trending swings breathing room to run into TP2/TP3
+                reversal_pullback_threshold = 1.10
                 stagnation_limit_mins = STAGNATION_MINS  # 180.0
 
             # ------------------------------------------------------------------
@@ -778,26 +778,26 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
             floor_label = None
 
             if is_scalp_trade:
-                if peak_gain_pct >= 2.20 and pnl_approx >= 1.70:
-                    target_floor_sl = round(entry * 1.0135, 6) if act == "LONG" else round(entry * 0.9865, 6)
-                    floor_label = "🔒 SCALP_FLOOR_+1.35%"
-                elif peak_gain_pct >= 1.60 and pnl_approx >= 1.15:
-                    target_floor_sl = round(entry * 1.0080, 6) if act == "LONG" else round(entry * 0.9920, 6)
-                    floor_label = "🔒 SCALP_FLOOR_+0.80%"
-                elif peak_gain_pct >= 1.15 and pnl_approx >= 0.80:
-                    # Give trade room to hit TP1 (+1.1R); ratchet once solidly past +1.15% peak
-                    target_floor_sl = round(entry * 1.0035, 6) if act == "LONG" else round(entry * 0.9965, 6)
-                    floor_label = "🛡️ SCALP_PROFIT_SHIELD_+0.35%"
+                if peak_gain_pct >= 2.60 and pnl_approx >= 2.00:
+                    target_floor_sl = round(entry * 1.0150, 6) if act == "LONG" else round(entry * 0.9850, 6)
+                    floor_label = "🔒 SCALP_FLOOR_+1.50%"
+                elif peak_gain_pct >= 1.90 and pnl_approx >= 1.35:
+                    target_floor_sl = round(entry * 1.0085, 6) if act == "LONG" else round(entry * 0.9915, 6)
+                    floor_label = "🔒 SCALP_FLOOR_+0.85%"
+                elif peak_gain_pct >= 1.30 and pnl_approx >= 0.90:
+                    # Give trade room to hit TP1 (+1.4R) without choking on micro-pullbacks
+                    target_floor_sl = round(entry * 1.0025, 6) if act == "LONG" else round(entry * 0.9975, 6)
+                    floor_label = "🛡️ SCALP_PROFIT_SHIELD_+0.25%"
             else:
-                if peak_gain_pct >= 2.40 and pnl_approx >= 1.90:
-                    target_floor_sl = round(entry * 1.0155, 6) if act == "LONG" else round(entry * 0.9845, 6)
-                    floor_label = "🔒 PROFIT_FLOOR_+1.55%"
-                elif peak_gain_pct >= 1.70 and pnl_approx >= 1.30:
-                    target_floor_sl = round(entry * 1.0095, 6) if act == "LONG" else round(entry * 0.9905, 6)
-                    floor_label = "🔒 PROFIT_FLOOR_+0.95%"
-                elif peak_gain_pct >= 1.15 and pnl_approx >= 0.85:
-                    target_floor_sl = round(entry * 1.0040, 6) if act == "LONG" else round(entry * 0.9960, 6)
-                    floor_label = "🛡️ PROFIT_BE_SHIELD_+0.40%"
+                if peak_gain_pct >= 2.90 and pnl_approx >= 2.25:
+                    target_floor_sl = round(entry * 1.0175, 6) if act == "LONG" else round(entry * 0.9825, 6)
+                    floor_label = "🔒 PROFIT_FLOOR_+1.75%"
+                elif peak_gain_pct >= 2.10 and pnl_approx >= 1.55:
+                    target_floor_sl = round(entry * 1.0105, 6) if act == "LONG" else round(entry * 0.9895, 6)
+                    floor_label = "🔒 PROFIT_FLOOR_+1.05%"
+                elif peak_gain_pct >= 1.45 and pnl_approx >= 1.00:
+                    target_floor_sl = round(entry * 1.0030, 6) if act == "LONG" else round(entry * 0.9970, 6)
+                    floor_label = "🛡️ PROFIT_BE_SHIELD_+0.30%"
 
             if target_floor_sl is not None:
                 is_better_sl = (target_floor_sl > current_sl) if act == "LONG" else (target_floor_sl < current_sl)
@@ -829,9 +829,9 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
             # ------------------------------------------------------------------
             # STEP 3.3: ADAPTIVE SUDDEN REVERSAL & PROFIT HARVEST DEFENSE
             # ------------------------------------------------------------------
-            min_harvest_pnl = 0.45 if is_scalp_trade else 0.55
+            min_harvest_pnl = 0.65 if is_scalp_trade else 0.80
             is_sudden_reversal = (peak_gain_pct >= reversal_min_gain and pullback_from_peak >= reversal_pullback_threshold and pnl_approx >= min_harvest_pnl)
-            is_peak_giveback = (peak_gain_pct >= 2.0 and pullback_from_peak >= 0.90 and pnl_approx >= 0.55)
+            is_peak_giveback = (peak_gain_pct >= 2.80 and pullback_from_peak >= 1.25 and pnl_approx >= 0.80)
 
             if (is_sudden_reversal or is_peak_giveback) and stage == 1 and "PEAK_EXIT" not in tag_current:
                 for oid in (sl_order_id, tp1_order_id, tp2_order_id, tp3_order_id):
