@@ -83,6 +83,7 @@ MAX_DAILY_TRADES = get_env_int("MAX_DAILY_TRADES", 999999)  # Fully uncapped by 
 MAX_SCALP_ATR_1H_PCT = get_env_float("MAX_SCALP_ATR_1H_PCT", 1.80)  # Hard 1H ATR ceiling for scalps (prevents noise stop-outs on capped SL)
 MAX_SWING_ATR_1H_PCT = get_env_float("MAX_SWING_ATR_1H_PCT", 2.20)  # Hard 1H ATR ceiling for swings (ensures SL >= ~0.85x 1H ATR)
 SCAN_UNIVERSE_SIZE = max(get_env_int("SCAN_UNIVERSE_SIZE", 120), 35)  # Scan top 120 unique liquid Binance USD-M perps per cycle
+ALLOW_TRADFI_PERPS = get_env_bool("ALLOW_TRADFI_PERPS", False)  # Exclude Binance stock/ETF/commodity TradFi perps by default (24/7 crypto only)
 ACCOUNT_BALANCE_SIMULATED = get_env_float("ACCOUNT_BALANCE_SIM", 10000.0)
 
 # Stagnation & Strategy Flags
