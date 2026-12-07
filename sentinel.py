@@ -622,7 +622,7 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                     sl_order_id = new_sl_id
                     tp1_order_id = ""
                     tp2_order_id = new_tp2_id
-                    tp1_badge = "(+1.1R SCALP TP1)" if is_scalp_trade else "(+1.3R)"
+                    tp1_badge = "(+1.4R SCALP TP1)" if is_scalp_trade else "(+1.3R)"
                     msg = (
                         f"🎯 <b>TP 1 HIT {tp1_badge} — 30% POSITION BANKED</b>\n\n"
                         f"• <b>Contract:</b> <code>{sym}</code> ({act})\n"
@@ -781,21 +781,21 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                 if peak_gain_pct >= 2.60 and pnl_approx >= 2.00:
                     target_floor_sl = round(entry * 1.0150, 6) if act == "LONG" else round(entry * 0.9850, 6)
                     floor_label = "🔒 SCALP_FLOOR_+1.50%"
-                elif peak_gain_pct >= 1.90 and pnl_approx >= 1.35:
-                    target_floor_sl = round(entry * 1.0085, 6) if act == "LONG" else round(entry * 0.9915, 6)
-                    floor_label = "🔒 SCALP_FLOOR_+0.85%"
-                elif peak_gain_pct >= 1.30 and pnl_approx >= 0.90:
-                    # Give trade room to hit TP1 (+1.4R) without choking on micro-pullbacks
+                elif peak_gain_pct >= 2.00 and pnl_approx >= 1.45:
+                    target_floor_sl = round(entry * 1.0090, 6) if act == "LONG" else round(entry * 0.9910, 6)
+                    floor_label = "🔒 SCALP_FLOOR_+0.90%"
+                elif peak_gain_pct >= 1.60 and pnl_approx >= 1.15:
+                    # Activate BE shield only after clearing ~85% of the run to TP1 (+1.4R) so normal pullbacks don't clip winners at +0.18%
                     target_floor_sl = round(entry * 1.0025, 6) if act == "LONG" else round(entry * 0.9975, 6)
                     floor_label = "🛡️ SCALP_PROFIT_SHIELD_+0.25%"
             else:
                 if peak_gain_pct >= 2.90 and pnl_approx >= 2.25:
                     target_floor_sl = round(entry * 1.0175, 6) if act == "LONG" else round(entry * 0.9825, 6)
                     floor_label = "🔒 PROFIT_FLOOR_+1.75%"
-                elif peak_gain_pct >= 2.10 and pnl_approx >= 1.55:
+                elif peak_gain_pct >= 2.20 and pnl_approx >= 1.60:
                     target_floor_sl = round(entry * 1.0105, 6) if act == "LONG" else round(entry * 0.9895, 6)
                     floor_label = "🔒 PROFIT_FLOOR_+1.05%"
-                elif peak_gain_pct >= 1.45 and pnl_approx >= 1.00:
+                elif peak_gain_pct >= 1.80 and pnl_approx >= 1.30:
                     target_floor_sl = round(entry * 1.0030, 6) if act == "LONG" else round(entry * 0.9970, 6)
                     floor_label = "🛡️ PROFIT_BE_SHIELD_+0.30%"
 
@@ -885,8 +885,8 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                         with get_db_connection() as conn:
                             conn.execute("UPDATE watched_signals SET current_sl = ?, binance_sl_order_id = ?, movement_tag = ? WHERE id = ?", (current_sl, sl_order_id, tag_current, w_id))
                         log_event("INFO", "SENTINEL_DEFENSE", f"Stagnant scalp {sym} ({pnl_approx:+.2f}% after {holding_mins:.0f}m) secured at BE Stop-Loss ${current_sl:.6f}")
-                elif pnl_approx <= 0.20:
-                    # Stalled scalp past 90m without reaching TP1: Close to recycle capital and prevent stop-out
+                elif pnl_approx <= 0.05 or (holding_mins >= 120.0 and pnl_approx <= 0.25):
+                    # Recycle flat/red scalps at 90m, and give mildly green scalps up to 120m to develop into TP1
                     for oid in (sl_order_id, tp1_order_id, tp2_order_id, tp3_order_id):
                         if oid:
                             await asyncio.to_thread(cancel_binance_order, sym, oid)
