@@ -37,6 +37,7 @@ from config_db import (
     MAX_SCALP_ATR_1H_PCT,
     MAX_SWING_ATR_1H_PCT,
     SCAN_UNIVERSE_SIZE,
+    ALLOW_TRADFI_PERPS,
     DEFAULT_LEVERAGE,
     SCALP_LEVERAGE,
     POSITION_SIZE_MULTIPLIER,
@@ -353,11 +354,30 @@ def calculate_deterministic_trade_levels(price: float, atr_1h: float, direction:
 
 TRADFI_PERP_BASES = {
     "NVDA", "TSLA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "AMD", "INTC", "MU",
-    "SNDK", "SPCX", "SKHY", "SOXL", "COIN", "MSTR", "PLTR", "HOOD", "SPY", "QQQ",
-    "XAU", "XAG", "CL", "WTI", "BRENT", "NG", "EUR", "GBP", "JPY"
+    "SNDK", "SPCX", "SKHY", "SKHYNIX", "SOXL", "SOXS", "COIN", "MSTR", "PLTR", "HOOD",
+    "SPY", "QQQ", "TQQQ", "EWY", "EWJ", "NBIS", "BZ", "GIGADEV", "DRAM", "ANT",
+    "XAU", "XAG", "XPT", "XPD", "CL", "WTI", "BRENT", "NG", "NATGAS", "COPPER",
+    "EUR", "GBP", "JPY"
 }
 
 def is_tradfi_symbol(symbol: str) -> bool:
+    """Detect Binance TradFi/Equity/ETF/Commodity/Index perpetuals via live exchangeInfo metadata + fallback list."""
+    try:
+        markets = getattr(public_exchange, "markets", None) or {}
+        m = markets.get(symbol)
+        if not m:
+            ccxt_sym = bridge_symbol_formats(symbol).get("ccxt", "")
+            m = markets.get(ccxt_sym)
+        if isinstance(m, dict):
+            info = m.get("info") or {}
+            ut = str(info.get("underlyingType") or "").upper()
+            ust = " ".join(str(x).upper() for x in (info.get("underlyingSubType") or []))
+            if ut and ut != "COIN":
+                return True
+            if any(k in ust for k in ("TRADFI", "STOCK", "EQUITY", "COMMODITY", "INDEX", "ETF", "FOREX")):
+                return True
+    except Exception:
+        pass
     base = bridge_symbol_formats(symbol).get("base", "").upper()
     return base in TRADFI_PERP_BASES
 
@@ -374,6 +394,7 @@ def calculate_objective_quant_score(
     chg_15m = float(tel.get("chg_15m_pct", 0.0) or 0.0)
     spread_pct = float(tel.get("spread_pct", 0.0) or 0.0)
     atr_1h_pct = float(tel.get("atr_1h_pct", 0.0) or 0.0)
+    whale_ls = float(tel.get("whale_ls_ratio", 1.0) or 1.0)
     curr_p = float(tel.get("p", 0.0) or 0.0)
     vwap_val = float(tel.get("vwap", 0.0) or 0.0)
     ema9_val = float(tel.get("ema9", 0.0) or 0.0)
@@ -393,14 +414,17 @@ def calculate_objective_quant_score(
     if atr_1h_pct < min_allowed_atr or atr_1h_pct > max_allowed_atr:
         return 0.10
 
-    # 1. DEDICATED 5m/15m SCALP SCORER
+    # 1. DEDICATED 5m/15m SCALP SCORER (Calibrated on Dec 2026 live Binance ledger)
     if is_scalp or strat_mode == "SCALP":
         if rel_vol < 0.55 or atr_1h_pct < 0.45 or atr_1h_pct > MAX_SCALP_ATR_1H_PCT:
             return 0.10
         if direction == "LONG":
-            if (not is_tradfi and btc_24h_pct < -1.5) or rsi_1h > 68.0 or rsi_1h < 35.0:
+            # Live audit: 100% of crypto scalp losses entered LONG at rsi_1h >= 61.3 or crowded whale_ls > 2.6
+            if (not is_tradfi and btc_24h_pct < -1.5) or rsi_1h > 61.0 or rsi_1h < 40.0 or whale_ls > 2.6:
                 return 0.10
-            if change_24h >= 12.0 or chg_15m > 1.25 or cvd_bias in ("NEGATIVE", "UNAVAILABLE") or book_ratio < 0.65:
+            if not is_tradfi and btc_24h_pct >= 6.5 and (rsi_1h > 58.0 or chg_15m > 0.70):
+                return 0.10
+            if change_24h >= 12.0 or chg_15m > 0.90 or cvd_bias in ("NEGATIVE", "UNAVAILABLE") or book_ratio < 0.65:
                 return 0.10
             score = 0.62
             if cvd_bias == "POSITIVE": score += 0.10
@@ -410,12 +434,14 @@ def calculate_objective_quant_score(
             if rel_vol >= 1.25: score += 0.06
             if book_ratio >= 1.15: score += 0.06
             elif book_ratio < 0.85: score -= 0.04
-            if chg_5m > 0.05 and chg_15m <= 0.85: score += 0.04
+            if chg_5m > 0.05 and chg_15m <= 0.75: score += 0.04
             if funding_rate <= 0.015: score += 0.03
         else:
-            if (not is_tradfi and btc_24h_pct > 1.8) or rsi_1h < 32.0 or rsi_1h > 65.0:
+            if (not is_tradfi and btc_24h_pct > 1.8) or rsi_1h < 32.0 or rsi_1h > 60.0 or whale_ls >= 2.5:
                 return 0.10
-            if change_24h <= -10.0 or chg_15m < -1.25 or cvd_bias in ("POSITIVE", "UNAVAILABLE") or book_ratio > 1.55:
+            if not is_tradfi and btc_24h_pct < -10.0 and rsi_1h < 38.0:
+                return 0.10
+            if change_24h <= -10.0 or chg_15m < -1.00 or cvd_bias in ("POSITIVE", "UNAVAILABLE") or book_ratio > 1.55:
                 return 0.10
             score = 0.62
             if cvd_bias == "NEGATIVE": score += 0.10
@@ -425,34 +451,34 @@ def calculate_objective_quant_score(
             if rel_vol >= 1.25: score += 0.06
             if book_ratio <= 0.88: score += 0.06
             elif book_ratio > 1.18: score -= 0.04
-            if chg_5m < -0.05 and chg_15m >= -0.85: score += 0.04
+            if chg_5m < -0.05 and chg_15m >= -0.80: score += 0.04
             if funding_rate >= -0.015: score += 0.03
         return round(max(0.10, min(0.95, score)), 2)
 
-    # 2. SWEEP REVERSION / WEEKEND MEAN-REVERSION SCORER
+    # 2. SWEEP REVERSION / WEEKEND MEAN-REVERSION SCORER (Strictly synchronized with Alignment Gate)
     if strat_mode == "SWEEP_REVERSION":
         if direction == "LONG":
-            if rsi_1h > 58.0 or cvd_bias == "NEGATIVE" or book_ratio < 0.70 or funding_rate >= 0.035:
+            if (not is_tradfi and btc_24h_pct < -3.0) or rsi_1h < 36.0 or rsi_1h > 52.0 or cvd_bias != "POSITIVE" or book_ratio < 0.70 or funding_rate >= 0.030 or whale_ls > 2.6:
                 return 0.10
-            if not (failed_bd or fast_bull or "REJECTION" in comp_sig or rsi_1h <= 46.0):
+            if not (failed_bd or fast_bull or "BULLISH_REJECTION" in comp_sig):
                 return 0.10
             score = 0.64
             if failed_bd or fast_bull: score += 0.10
             if "BULLISH_REJECTION" in comp_sig: score += 0.06
-            if 32.0 <= rsi_1h <= 48.0: score += 0.08
+            if 38.0 <= rsi_1h <= 50.0: score += 0.08
             if funding_rate <= 0.005: score += 0.05
             if book_ratio >= 1.10: score += 0.06
             elif book_ratio < 0.90: score -= 0.05
             if cvd_bias == "POSITIVE": score += 0.05
         else:
-            if rsi_1h < 42.0 or cvd_bias == "POSITIVE" or book_ratio > 1.45 or funding_rate <= -0.035:
+            if (not is_tradfi and btc_24h_pct > 3.5) or rsi_1h < 48.0 or rsi_1h > 66.0 or cvd_bias != "NEGATIVE" or book_ratio > 1.45 or funding_rate <= -0.030 or whale_ls >= 2.5:
                 return 0.10
-            if not (failed_bo or fast_bear or "REJECTION" in comp_sig or rsi_1h >= 54.0):
+            if not (failed_bo or fast_bear or "BEARISH_REJECTION" in comp_sig):
                 return 0.10
             score = 0.64
             if failed_bo or fast_bear: score += 0.10
             if "BEARISH_REJECTION" in comp_sig: score += 0.06
-            if 52.0 <= rsi_1h <= 68.0: score += 0.08
+            if 50.0 <= rsi_1h <= 64.0: score += 0.08
             if funding_rate >= 0.005: score += 0.05
             if book_ratio <= 0.90: score += 0.06
             elif book_ratio > 1.12: score -= 0.05
@@ -460,20 +486,22 @@ def calculate_objective_quant_score(
         if vol_m >= 25.0: score += 0.04
         return round(max(0.10, min(0.95, score)), 2)
 
-    # 3. TREND MOMENTUM SWING SCORER (Consistent CVD veto + softened book_ratio cliff for liquid majors)
+    # 3. TREND MOMENTUM SWING SCORER (Tightened RSI top/bottom & post-crash short protection)
     if direction == "LONG":
         if not is_tradfi and btc_24h_pct < -1.5:
             return 0.10
-        if rsi_1h > 67.0 or rsi_1h < 42.0 or cvd_bias in ("NEGATIVE", "UNAVAILABLE"):
+        if rsi_1h > 60.0 or rsi_1h < 45.0 or cvd_bias in ("NEGATIVE", "UNAVAILABLE") or whale_ls > 2.6:
             return 0.10
-        if change_24h >= 12.0 or funding_rate >= 0.030 or book_ratio < 0.65:
+        if not is_tradfi and btc_24h_pct >= 6.5 and rsi_1h > 57.0:
+            return 0.10
+        if change_24h >= 11.0 or funding_rate >= 0.025 or book_ratio < 0.65:
             return 0.10
     else:  # SHORT
-        if not is_tradfi and btc_24h_pct > 2.2:
+        if not is_tradfi and (btc_24h_pct > 2.0 or btc_24h_pct < -8.0):
             return 0.10
-        if rsi_1h < 38.0 or rsi_1h > 60.0 or cvd_bias in ("POSITIVE", "UNAVAILABLE"):
+        if rsi_1h < 40.0 or rsi_1h > 58.0 or cvd_bias in ("POSITIVE", "UNAVAILABLE") or whale_ls >= 2.5:
             return 0.10
-        if change_24h <= -10.0 or funding_rate <= -0.035 or book_ratio > 1.55:
+        if change_24h <= -9.5 or funding_rate <= -0.030 or book_ratio > 1.55:
             return 0.10
 
     score = 0.63
@@ -481,8 +509,8 @@ def calculate_objective_quant_score(
     if direction == "LONG":
         if is_tradfi or btc_24h_pct >= 0.2: score += 0.07
         if (0.2 <= change_24h <= 7.5) if is_tradfi else (0.2 <= (change_24h - btc_24h_pct) <= 7.5): score += 0.09
-        if 45.0 <= rsi_1h <= 62.0: score += 0.09
-        if 44.0 <= rsi_4h <= 65.0: score += 0.07
+        if 46.0 <= rsi_1h <= 58.0: score += 0.09
+        if 44.0 <= rsi_4h <= 62.0: score += 0.07
         if funding_rate <= 0.012: score += 0.05
         if book_ratio >= 1.12: score += 0.07
         elif book_ratio < 0.88: score -= 0.06
@@ -490,7 +518,7 @@ def calculate_objective_quant_score(
     else:  # SHORT
         if is_tradfi or btc_24h_pct <= -0.3: score += 0.08
         if (-7.5 <= change_24h <= -0.3) if is_tradfi else (-7.5 <= (change_24h - btc_24h_pct) <= -0.3): score += 0.09
-        if 41.0 <= rsi_1h <= 56.0: score += 0.10
+        if 42.0 <= rsi_1h <= 56.0: score += 0.10
         if 40.0 <= rsi_4h <= 58.0: score += 0.07
         if -0.025 <= funding_rate <= 0.015: score += 0.05
         if book_ratio <= 0.88: score += 0.07
@@ -503,11 +531,11 @@ def calculate_objective_quant_score(
     score = min(0.92, score)
 
     if direction == "LONG":
-        if rsi_1h > 64.0: score -= 0.16
-        if change_24h >= 8.5: score -= 0.16
+        if rsi_1h > 59.0: score -= 0.10
+        if change_24h >= 8.5: score -= 0.14
     else:
-        if rsi_1h < 40.0: score -= 0.18
-        if change_24h <= -8.0: score -= 0.16
+        if rsi_1h < 41.5: score -= 0.12
+        if change_24h <= -8.0: score -= 0.14
 
     return round(max(0.10, min(0.95, score)), 2)
 
@@ -792,13 +820,14 @@ async def fetch_microstructure_data_async(session: aiohttp.ClientSession, symbol
     return out
 
 async def fetch_live_world_and_crypto_news() -> str:
+    """Fetch concise crypto-native background headlines only; never inject perpetual Fed/political alarm sirens or lagging Fear & Greed."""
     headlines = []
+    systemic_shock_alerts = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    high_impact_alerts = []
-    
+
     async def fetch_url(session, url):
         try:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=4.5)) as resp:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=4.0)) as resp:
                 if resp.status == 200:
                     return await resp.text()
         except Exception:
@@ -806,81 +835,52 @@ async def fetch_live_world_and_crypto_news() -> str:
         return None
 
     async with aiohttp.ClientSession() as session:
-        t_yahoo, t_goog, t_ct, t_cd, t_fng = await asyncio.gather(
-            fetch_url(session, "https://finance.yahoo.com/news/rssindex"),
-            fetch_url(session, "https://news.google.com/rss/search?q=Federal+Reserve+OR+CPI+OR+Inflation+OR+FOMC+OR+Recession&hl=en-US&gl=US&ceid=US:en"),
-            fetch_url(session, "https://cointelegraph.com/rss"),
+        t_cd, t_ct = await asyncio.gather(
             fetch_url(session, "https://www.coindesk.com/arc/outboundfeeds/rss/"),
-            fetch_url(session, "https://api.alternative.me/fng/?limit=1")
+            fetch_url(session, "https://cointelegraph.com/rss"),
         )
 
-    # 1. Global Financial & Macro News (Yahoo Finance)
-    if t_yahoo:
-        try:
-            root = ET.fromstring(t_yahoo)
-            for item in root.findall("./channel/item")[:4]:
-                t = item.find("title")
-                if t is not None and t.text:
-                    clean_txt = re.sub(r'<[^>]+>', '', t.text).strip()
-                    headlines.append(f"[Global Markets/Finance] {clean_txt}")
-                    if any(k in clean_txt.upper() for k in ["FOMC", "FED", "RATE HIKE", "RATE CUT", "POWELL", "CPI", "INFLATION", "PAYROLLS", "RECESSION", "TARIFF", "WAR"]):
-                        high_impact_alerts.append(f"⚠️ {clean_txt}")
-        except Exception:
-            pass
+    shock_keywords = (
+        "HACKED", "EXPLOIT", "DEPEG", "INSOLVENT", "INSOLVENCY",
+        "HALTS WITHDRAWALS", "PAUSES WITHDRAWALS", "BANKRUPTCY", "EMERGENCY RATE"
+    )
 
-    # 2. Central Bank & Macroeconomic Economic Indicators (Google News Macro)
-    if t_goog:
+    for source_label, xml_txt in (("CoinDesk", t_cd), ("CoinTelegraph", t_ct)):
+        if not xml_txt:
+            continue
         try:
-            root = ET.fromstring(t_goog)
+            root = ET.fromstring(xml_txt)
             for item in root.findall("./channel/item")[:3]:
                 t = item.find("title")
                 if t is not None and t.text:
-                    clean_txt = re.sub(r'<[^>]+>', '', t.text).strip()
-                    headlines.append(f"[Global Macro Policy] {clean_txt}")
-                    if any(k in clean_txt.upper() for k in ["FOMC", "FED", "RATE", "POWELL", "CPI", "INFLATION", "NFP"]):
-                        high_impact_alerts.append(f"⚠️ {clean_txt}")
-        except Exception:
-            pass
-
-    # 3. Crypto Native Major News (CoinDesk & CoinTelegraph)
-    if t_cd:
-        try:
-            root = ET.fromstring(t_cd)
-            for item in root.findall("./channel/item")[:3]:
-                t = item.find("title")
-                if t is not None and t.text:
-                    headlines.append(f"[Crypto Macro] {re.sub(r'<[^>]+>', '', t.text).strip()}")
-        except Exception:
-            pass
-
-    if t_ct:
-        try:
-            root = ET.fromstring(t_ct)
-            for item in root.findall("./channel/item")[:3]:
-                t = item.find("title")
-                if t is not None and t.text:
-                    headlines.append(f"[Crypto Market] {re.sub(r'<[^>]+>', '', t.text).strip()}")
-        except Exception:
-            pass
-
-    # 4. Sentiment Index
-    if t_fng:
-        try:
-            data = json.loads(t_fng).get("data", [])[0]
-            headlines.append(f"[Global Sentiment] Fear & Greed Index: {data.get('value', '50')} ({data.get('value_classification', 'Neutral')})")
+                    clean_txt = re.sub(r"<[^>]+>", "", t.text).strip()
+                    if not clean_txt:
+                        continue
+                    headlines.append(f"[{source_label}] {clean_txt}")
+                    upper_txt = clean_txt.upper()
+                    if any(k in upper_txt for k in shock_keywords):
+                        systemic_shock_alerts.append(f"⚠️ [{source_label}] {clean_txt}")
         except Exception:
             pass
 
     final_report = []
-    if high_impact_alerts:
-        final_report.append("[🚨 HIGH-IMPACT MACRO / FINANCIAL CATALYST DETECTED]\n" + "\n".join(high_impact_alerts[:3]))
+    if systemic_shock_alerts:
+        final_report.append(
+            "[CONFIRMED CRYPTO SYSTEMIC RISK WATCH — VERIFY AGAINST LIVE BTC CANDLES]\n"
+            + "\n".join(systemic_shock_alerts[:2])
+        )
     if headlines:
-        final_report.append("[LIVE FINANCIAL & CRYPTO FEEDS]\n" + "\n".join(headlines[:10]))
+        final_report.append(
+            "[BACKGROUND CRYPTO HEADLINES — SECONDARY CONTEXT ONLY; NEVER OVERRIDE LIVE BINANCE PRICE/ORDERFLOW]\n"
+            + "\n".join(headlines[:4])
+        )
 
-    return "\n\n".join(final_report) if final_report else "Normal global liquidity and financial conditions."
+    return "\n\n".join(final_report) if final_report else "No systemic crypto risk headlines detected."
 
 async def fetch_full_market_universe_tickers() -> list:
     try:
+        if not getattr(public_exchange, "markets", None):
+            await asyncio.to_thread(public_exchange.load_markets)
         tickers = await asyncio.to_thread(public_exchange.fetch_tickers)
     except Exception as e:
         log_event("ERROR", "SCANNER_TICKERS", f"Exchange fetch_tickers failure: {e}")
@@ -913,6 +913,8 @@ async def fetch_full_market_universe_tickers() -> list:
         if not data or not (":USDT" in symbol or ":USDC" in symbol):
             continue
         if symbol in cooldown_list:
+            continue
+        if (not ALLOW_TRADFI_PERPS) and is_tradfi_symbol(symbol):
             continue
         base_asset = symbol.split("/")[0].upper()
         if base_asset in seen_bases:
@@ -1032,18 +1034,19 @@ async def fetch_full_market_universe_tickers() -> list:
     return verified_candidates
 
 ANTI_FAKE_SYSTEM_PROMPT = (
-    "You are a strict quantitative trading analyst. Base EVERY statement solely on exact numeric values and flags "
-    "present in the user's JSON payload. NEVER invent or assume levels, candles, volume, or indicators not provided. "
-    "NEVER rationalize a contradicting metric (for example, never write 'despite negative CVD' for a LONG or "
-    "'despite bullish book' for a SHORT). NEVER make concessions in your thesis with phrasing like 'though', 'although', "
-    "'despite', 'even though', or 'below the ... gate'. "
-    "HARD VOLATILITY / ATR-VS-STOP-LOSS FILTER: Our execution engine uses tight deterministic Stop-Losses (0.90%-1.35% scalp, "
-    "1.10%-1.85% swing) with 30%/35%/35% scale-out targets at +1.3R..1.4R / +2.2R / +3.4R..3.5R after ~0.10% round-trip taker fees + spread. "
-    "STRICTLY DISQUALIFY extreme-volatility movers whose `atr_1h_pct > 2.20` (swing) or `atr_1h_pct > 1.80` (scalp) — a 1.3%-1.8% stop on "
-    "a 4%-9% 1H ATR coin is sub-0.35x candle noise and guarantees stop-outs. Prioritize high-liquidity pairs where `0.45 <= atr_1h_pct <= 1.80` "
-    "(healthy 0.85x-2.0x ATR stop geometry like BTC/ETH/SOL/liquid mid-caps) and clean trend/order-flow runway to reach TP2/TP3. "
-    "If any required condition fails or signals conflict, DISQUALIFY the symbol. "
-    "Returning action='HOLD' with an empty setup list [] is always better than forcing a low-quality trade."
+    "You are a strict quantitative crypto futures analyst trading solely on live Binance USD-M Perpetual telemetry "
+    "(candles, RSI, EMA, VWAP, ATR, ADX, taker CVD, L2 orderbook depth, funding, OI, and top-trader ratios — NOT TradingView and NOT opinion news). "
+    "PRIMARY TRUTH LAW: Live Binance price structure, 15m/1H/4H candles, CVD, and ATR ALWAYS outrank news headlines. "
+    "Treat any news headlines as strictly secondary background context; NEVER veto a clean technical setup, flip regime permissions, "
+    "or exit an open position because of routine Fed, political, or op-ed headlines. Only classify MACRO_SHOCK when a confirmed systemic "
+    "crypto event (major exchange hack/insolvency or stablecoin depeg) coincides with a live BTC shock candle (|chg_15m_pct| >= 1.5% or |chg_1h_pct| >= 2.5%). "
+    "DATA GROUNDING & CONTRADICTION BAN: Base EVERY statement solely on exact numeric values and flags in the user's JSON payload. "
+    "NEVER invent levels or indicators. NEVER rationalize a contradicting metric or use concession phrasing ('though', 'although', 'despite', 'even though', 'below the ... gate'). "
+    "HARD VOLATILITY / ATR-VS-STOP-LOSS FILTER: Execution uses tight deterministic Stop-Losses (0.90%-1.35% scalp, 1.10%-1.85% swing) "
+    "with 30%/35%/35% scale-out targets at +1.3R..1.4R / +2.2R / +3.4R..3.5R after ~0.10% round-trip taker fees + spread. "
+    "STRICTLY DISQUALIFY coins with `atr_1h_pct > 2.20` (swing) or `atr_1h_pct > 1.80` (scalp). "
+    "SELECTION DISCIPLINE: Only select symbols that ALREADY pass deterministic pre-qualification (`pre_quant >= 0.72` and `best_side != 'NONE'`). "
+    "Returning action='HOLD' with [] is ALWAYS preferred over forcing a marginal trade."
 )
 
 def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_regime: dict, btc_24h_pct: float, capital_info: dict = None, active_positions: list = None, pending_watchlist: list = None, previous_regime: str = "UNCERTAIN") -> dict:
@@ -1105,98 +1108,95 @@ def analyze_macro_universe_with_ai(market_universe: list, live_news: str, btc_re
     ROLE DIVISION (SWING ONLY — DO NOT PROPOSE SCALPS):
     ======================================================================
     - Your trade selection responsibility is EXCLUSIVELY **SWING** setups (`FAST TRADE` / `SLOW TRADE`, 4h-24h horizon, ATR Stop-Loss 1.10%-1.85%, TP1 +1.3R [30%] / TP2 +2.1R..2.2R [35%] / TP3 +3.2R..3.5R [35%]).
-    - PAYOFF EXPECTANCY LAW: Full stop-outs cost `-1.0R` (-1.1% to -1.85%), while full scaled winners earn `~+2.38R` net of `0.10%` round-trip taker fees + spread. Cutting winners early at +0.4%-+0.8% destroys expectancy — you MUST pick setups with clean trend/order-flow runway AND let winners reach TP1/TP2/TP3.
-    - The 25 coins below are ALREADY pre-filtered and ranked from the top ~120 unique liquid Binance USD-M perps by deterministic `pre_quant` score (`best_side` / `best_mode`). Prioritize coins with `pre_quant >= 0.72` and `best_side != "NONE"`.
+    - PAYOFF EXPECTANCY LAW: Full stop-outs cost `-1.0R` (-1.1% to -1.85%), while full scaled winners earn `~+2.38R` net of `0.10%` round-trip taker fees + spread. Cutting winners early destroys expectancy — pick ONLY clean runway setups AND let winners reach TP1/TP2/TP3.
+    - The 25 coins below are ALREADY pre-filtered and ranked from the top ~120 unique liquid Binance USD-M crypto perps by deterministic `pre_quant` score (`best_side` / `best_mode`).
+    - HARD SELECTION PREREQUISITE: You may ONLY select symbols where `pre_quant >= 0.72` AND `best_side != "NONE"`, and your `action` MUST match `best_side` and `strategy_mode` MUST match `best_mode`. NEVER pick a symbol with `best_side == "NONE"`.
     - DO NOT propose 5m/15m micro-scalps here. A dedicated Scalp Sniper prompt handles short-term scalps separately.
-    - Your other two duties are: (1) classifying the current market regime, and (2) auditing active positions & pending orders.
+    - Your other two duties are: (1) classifying the current market regime strictly from Binance price/BTC/universe telemetry, and (2) auditing active positions & pending orders.
 
     ======================================================================
-    STRICT ANTI-FAKE-ANALYSIS, ATR-VS-SL & EVIDENCE RULES:
+    STRICT PRICE-ACTION PRIMACY, ATR-VS-SL & EVIDENCE RULES:
     ======================================================================
-    1. DATA GROUNDING: Cite ONLY exact field values present in the JSON (`p`, `rsi_1h`, `rsi_4h`, `ema21_1h`, `ema21_dist_pct`, `adx_1h`, `rel_vol`, `chg_1h_pct`, `chg_4h_pct`, `atr_1h_pct`, `book_ratio`, `cvd_bias`, `whale_ls_ratio`, `pre_quant`). Never invent S/R zones, OI, or patterns not backed by the numbers.
-    2. CONTRADICTION BAN: Never excuse a conflicting metric (e.g., never long with `cvd_bias`=="NEGATIVE", never short with `cvd_bias`=="POSITIVE"). If signals conflict, skip the coin.
-    3. HARD ATR-VS-STOP-LOSS NOISE FILTER (CRITICAL):
-       - STRICTLY DISQUALIFY any coin with `atr_1h_pct > 2.20` OR `atr_1h_pct < 0.40`. Extreme movers (3%-9% 1H ATR) turn a 1.10%-1.85% stop-loss into sub-0.4x candle noise and bleed capital via repeated stop-outs.
-       - STRONGLY PREFER liquid majors and mid-caps (`v_m >= 20.0`, `spread_pct <= 0.12`, `0.50 <= atr_1h_pct <= 1.80`, `pre_quant >= 0.72`) where our 1.10%-1.85% Stop-Loss represents a healthy `0.85x-2.0x` 1H ATR buffer and the trend has clear runway to reach TP2 (+2.2R) / TP3 (+3.5R).
-       - Avoid correlated over-exposure: favor distinct, highest-conviction setups rather than stacking redundant correlated beta.
-    4. ACTIVE POSITION RUNNER PROTECTION (CRITICAL FOR PROFITABILITY):
-       - Sentinel already manages hard SL, TP1/TP2/TP3 brackets, and profit-floor ratchets in real time every 8 seconds.
-       - Default to `"verdict": "HOLD"` on active positions! NEVER recommend `EXIT`, `REDUCE`, `TAKE_PARTIAL_PROFIT`, or `MOVE_STOP` on a healthy winning trade below `+1.40%` PnL. Only issue `EXIT` on an unmistakable structural invalidation or severe macro shock.
+    1. PRICE ACTION & ORDER FLOW FIRST (NO NEWS OVER-REACTION):
+       - Base regime classification and trade decisions strictly on live Binance telemetry (`btc_regime`, `btc_24h_pct`, `rsi_1h`, `rsi_4h`, `ema21_dist_pct`, `adx_1h`, `atr_1h_pct`, `cvd_bias`, `book_ratio`, `whale_ls_ratio`, `pre_quant`).
+       - News headlines below are background context ONLY. NEVER cite routine macro/opinion headlines to block valid setups, flip `new_long_allowed`/`new_short_allowed`, or exit an open position. Only classify `MACRO_SHOCK` if a confirmed systemic crypto event (hack/depeg/insolvency) coincides with a live BTC shock candle (`|chg_15m_pct| >= 1.5%` or `|chg_1h_pct| >= 2.5%`).
+    2. DATA GROUNDING & CONTRADICTION BAN:
+       - Cite ONLY exact field values present in the JSON. Never excuse a conflicting metric (e.g., never long with `cvd_bias == "NEGATIVE"`, never short with `cvd_bias == "POSITIVE"`).
+    3. HARD ATR-VS-STOP-LOSS NOISE FILTER:
+       - STRICTLY DISQUALIFY any coin with `atr_1h_pct > 2.20` OR `atr_1h_pct < 0.40`.
+       - Prefer liquid crypto majors and mid-caps (`v_m >= 20.0`, `spread_pct <= 0.12`, `0.50 <= atr_1h_pct <= 1.80`, `pre_quant >= 0.75`) where our 1.10%-1.85% SL provides healthy `0.85x-2.0x` 1H ATR room toward TP2/TP3.
+    4. ACTIVE POSITION RUNNER PROTECTION (CRITICAL):
+       - Sentinel already manages hard SL, TP1/TP2/TP3 brackets, and profit-floor ratchets every 8 seconds.
+       - Default to `"verdict": "HOLD"` on active positions! NEVER recommend `EXIT`, `REDUCE`, `TAKE_PARTIAL_PROFIT`, or `MOVE_STOP` on a healthy winning trade below `+1.40%` PnL. Only issue `EXIT` on unmistakable live price/structure invalidation.
     5. MANDATORY THESIS CITATIONS: Every `strategic_thesis` MUST include at least 3 exact supplied numeric metrics INCLUDING `atr_1h_pct` (e.g., `atr_1h_pct=0.82%, rsi_1h=54.2, rsi_4h=56.0, ema21_dist=+0.6%, cvd=POSITIVE`).
-    6. PROFIT-HUNTING WITHOUT FAKE DATA: Select `1 to 2` highest-EV SWING setups whenever candidates with `pre_quant >= 0.70` and clean 1H/4H alignment exist (`TREND_MOMENTUM` continuation OR `SWEEP_REVERSION` sweep). Return `"action": "HOLD"` with `[]` ONLY if zero candidates pass the mode gates below.
+    6. ZERO FORCED TRADES: Select `0 to 2` A+ SWING setups ONLY from candidates with `pre_quant >= 0.72` and `best_side != "NONE"` that pass every mode gate below. If ZERO candidates qualify cleanly, return `"action": "HOLD"` with `[]`.
 
     ======================================================================
-    SWING EVALUATION & REGIME RULES (MODE-SPECIFIC):
+    SWING EVALUATION & REGIME RULES (MODE-SPECIFIC — CRYPTO-CALIBRATED):
     ======================================================================
     1. MODE A — `TREND_MOMENTUM` GATES:
        - `LONG` Trend:
          * `0.40 <= atr_1h_pct <= 2.20` (prefer `0.50 <= atr_1h_pct <= 1.80`) AND `spread_pct <= 0.15`
-         * `44.0 <= rsi_1h <= 66.0` AND `rsi_4h >= 44.0`
+         * `45.0 <= rsi_1h <= 60.0` (STRICTLY NO overbought longs above RSI 60; if `BTC 24h >= +6.5%`, require `rsi_1h <= 57.0`) AND `rsi_4h >= 44.0`
          * `-1.2 <= ema21_dist_pct <= 2.6` (within ~1.5x ATR of EMA21) AND `-10.0 < c < 11.0`
          * `book_ratio >= 0.65` (prefer `>= 1.05`) AND `cvd_bias != "NEGATIVE"` AND `cvd_bias != "UNAVAILABLE"`
-         * `whale_ls_ratio <= 2.8` AND `failed_breakout == false` AND `live_candle_sig != "LIVE_BEARISH_EXPANSION"`
+         * `whale_ls_ratio <= 2.6` (UNCONDITIONAL — never buy crowded longs) AND `failed_breakout == false` AND `live_candle_sig != "LIVE_BEARISH_EXPANSION"`
          * Breakouts near 24h high (`p >= hi * 0.992`) are ONLY allowed when `adx_1h >= 25.0` and `rel_vol >= 1.15` and `cvd_bias == "POSITIVE"`.
        - `SHORT` Trend:
          * `0.40 <= atr_1h_pct <= 2.20` (prefer `0.50 <= atr_1h_pct <= 1.80`) AND `spread_pct <= 0.15`
-         * `39.0 <= rsi_1h <= 58.0` AND `rsi_4h <= 58.0`
+         * `40.0 <= rsi_1h <= 58.0` AND `rsi_4h <= 58.0` AND `BTC 24h >= -8.0%` (NEVER chase short swings after BTC already dumped > 8%)
          * `-2.6 <= ema21_dist_pct <= 1.2` (within ~1.5x ATR of EMA21) AND `-9.5 < c < 10.0`
          * `book_ratio <= 1.55` (prefer `<= 0.95`) AND `cvd_bias != "POSITIVE"` AND `cvd_bias != "UNAVAILABLE"`
          * `whale_ls_ratio < 2.5` AND `failed_breakdown == false` AND `live_candle_sig != "LIVE_BULLISH_EXPANSION"`
          * Breakdowns near 24h low (`p <= lo * 1.010`) are ONLY allowed when `adx_1h >= 25.0` and `rel_vol >= 1.15` and `cvd_bias == "NEGATIVE"`.
 
-    2. MODE B — `SWEEP_REVERSION` GATES (Range Extremes & Weekends):
-       - `LONG` Sweep: `0.40 <= atr_1h_pct <= 2.20`, `failed_breakdown == true` or `completed_candle_sig == "BULLISH_REJECTION"`, `rsi_1h <= 52.0`, `cvd_bias != "NEGATIVE"`, `book_ratio >= 0.65`, `spread_pct <= 0.15`.
-       - `SHORT` Sweep: `0.40 <= atr_1h_pct <= 2.20`, `failed_breakout == true` or `completed_candle_sig == "BEARISH_REJECTION"`, `rsi_1h >= 48.0`, `cvd_bias != "POSITIVE"`, `book_ratio <= 1.55`, `spread_pct <= 0.15`.
+    2. MODE B — `SWEEP_REVERSION` GATES (Range Extremes & Weekends — NO Knife-Catching):
+       - `LONG` Sweep: `0.40 <= atr_1h_pct <= 2.20`, `36.0 <= rsi_1h <= 52.0` (NEVER long RSI < 36 free-falls or RSI > 52 mid-range), `failed_breakdown == true` or `completed_candle_sig == "BULLISH_REJECTION"`, `cvd_bias == "POSITIVE"`, `whale_ls_ratio <= 2.6`, `book_ratio >= 0.70`, `BTC 24h >= -3.0%`, `spread_pct <= 0.15`.
+       - `SHORT` Sweep: `0.40 <= atr_1h_pct <= 2.20`, `48.0 <= rsi_1h <= 66.0`, `failed_breakout == true` or `completed_candle_sig == "BEARISH_REJECTION"`, `cvd_bias == "NEGATIVE"`, `whale_ls_ratio < 2.5`, `book_ratio <= 1.45`, `BTC 24h <= +3.5%`, `spread_pct <= 0.15`.
 
     3. ANTI-ANCHORING & REVERSAL DEFENSE:
 """
         + f'       The previous market regime (`previous_regime` = "{previous_regime}") is historical context only.\n'
-        + """       Evaluate current `chg_1h_pct`, `chg_4h_pct`, `completed_candle_sig`, `live_candle_sig`, `failed_breakdown`, and `failed_breakout` independently.
-       - If `failed_breakdown` is true on key assets, do NOT propose new shorts (`new_short_allowed = false` if market-wide).
-       - If `failed_breakout` is true on key assets, do NOT propose new longs (`new_long_allowed = false` if market-wide).
+        + """       Evaluate current `chg_1h_pct`, `chg_4h_pct`, `completed_candle_sig`, `live_candle_sig`, `failed_breakdown`, and `failed_breakout` independently from live Binance candles.
+       - If `failed_breakdown` is true on key crypto leaders, set `new_short_allowed = false`.
+       - If `failed_breakout` is true on key crypto leaders, set `new_long_allowed = false`.
 
-    3. ASSET CLASS SEPARATION:
-       - If `asset_class == "CRYPTO"`, factor in `btc_regime` and `btc_24h_pct`.
-       - If `asset_class == "TRADFI"` (equities/commodities), evaluate the ticker's own 1H/4H structure and order flow without forcing BTC correlation.
-
-    4. REGIME CLASSIFICATION:
+    4. REGIME CLASSIFICATION (PRICE & ORDERFLOW DRIVEN):
        Return exactly one in `market_regime.classification`:
        TREND_UP | TREND_DOWN | RANGE | BREAKOUT_CANDIDATE | BREAKDOWN_CANDIDATE | POSSIBLE_BULLISH_REVERSAL | CONFIRMED_BULLISH_REVERSAL | POSSIBLE_BEARISH_REVERSAL | CONFIRMED_BEARISH_REVERSAL | TRANSITION | HIGH_VOLATILITY | MACRO_SHOCK | LIQUIDITY_STRESS | UNCERTAIN
 
     5. DECISION PRIORITY:
-       1. Data integrity (never fabricate missing data)
-       2. Existing position risk (`HOLD` | `REDUCE` | `EXIT` | `MOVE_STOP` | `TAKE_PARTIAL_PROFIT`)
+       1. Live Binance data integrity (never fabricate missing data or rely on opinion headlines)
+       2. Existing position risk (`HOLD` default | `REDUCE` | `EXIT` | `MOVE_STOP` | `TAKE_PARTIAL_PROFIT`)
        3. Pending limit orders (`KEEP` | `MODIFY` | `CANCEL`)
        4. Market regime & directional permissions (`new_long_allowed`, `new_short_allowed`)
-       5. 0 to 2 A+ SWING opportunities grounded in 1H/4H telemetry
+       5. 0 to 2 A+ SWING opportunities with `pre_quant >= 0.72` and `best_side != "NONE"`
 
-    6. CONDITIONAL REGIME & MACRO DIRECTIVES (EVALUATE AGAINST SUPPLIED CONTEXT BELOW):
-       - IF `is_weekend_regime == true` (CME CLOSED & LOW INSTITUTIONAL VOLUME):
+    6. CONDITIONAL REGIME DIRECTIVES (EVALUATE AGAINST LIVE BTC TELEMETRY BELOW):
+       - IF `is_weekend_regime == true` (LOW WEEKEND VOLUME):
          * Prioritize `SWEEP_REVERSION` setups at clear range extremes (`failed_breakdown`/`failed_breakout` or rejection wicks), or `TREND_MOMENTUM` ONLY when `adx_1h >= 25` and `cvd_bias` confirms.
-       - IF `BTC 24h Change <= -0.8%` (BEARISH 24H MACRO CONTEXT):
-         * Higher-timeframe BTC 24h bias is bearish, BUT check 1H/15m price action and `failed_breakdown` before shorting crypto pairs.
-         * If immediate candle momentum has flipped bullish (`failed_breakdown == true`), DO NOT force blind shorts.
-       - IF BTC `regime == "RANGING"` OR `adx < 22.0` (SIDEWAYS / RANGE MARKET REGIME):
-         * Market is range-bound (ADX < 22).
-         * Avoid chasing mid-range chop; select clean `SWEEP_REVERSION` swing setups near range extremes (`failed_breakdown` / `failed_breakout` + rejection) or return `HOLD`.
+       - IF `BTC 24h Change <= -0.8%`:
+         * Higher-timeframe BTC 24h bias is bearish, BUT check 1H/15m price action and `failed_breakdown` before shorting; never short if `BTC 24h < -8.0%`.
+       - IF BTC `regime == "RANGING"` OR `adx < 22.0`:
+         * Market is range-bound (ADX < 22). Avoid mid-range chop; select clean `SWEEP_REVERSION` setups with `best_side != "NONE"` or return `HOLD`.
 
     [CURRENT ACCOUNT CAPITAL & MARGIN CAPACITY]
 """
         + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD | Mode: {cap_mode}\n\n"
-        + "    [PREVIOUS REGIME & BTC MULTI-TIMEFRAME CONTEXT]\n"
+        + "    [PREVIOUS REGIME & BTC MULTI-TIMEFRAME CONTEXT (PRIMARY SIGNAL)]\n"
         + f"    • Previous Cycle Regime: {previous_regime}\n"
         + f"    • Weekend Regime (`is_weekend_regime`): {is_weekend}\n"
         + f"    • BTC Technical Summary: {json.dumps(btc_regime)} | BTC 24h Change: {btc_24h_pct:+.2f}%\n\n"
-        + f"    {live_news}\n\n"
         + "    [ACTIVE POSITIONS - DEFENSE & REVERSAL AUDIT]\n"
         + "    Format: [symbol, action, trade_speed, entry, curr_price, pnl_pct, peak_gain_pct, pullback_from_peak]\n"
         + f"    {active_pos_section}\n\n"
         + "    [PENDING WATCHLIST & LIMIT ORDERS AUDIT (Stage 0 - Review for Invalidation)]\n"
         + "    Format: [id, symbol, action, trade_speed, planned_entry, curr_price, dist_to_entry_pct, thesis, pending_mins, order_id]\n"
         + f"    {pending_watch_section}\n\n"
-        + "    [SWING UNIVERSE (Top 25 Liquid Perps — 1H/4H Structure & Order Flow)]\n"
-        + "    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_15m_pct, chg_1h_pct, chg_4h_pct, rsi_1h, rsi_4h, ema21_1h, ema21_dist_pct, atr_1h_pct, adx_1h, rel_vol, v_m (vol M$), fr (funding%), oi_m (OI M$), book_ratio, whale_ls_ratio, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, hi (24h high), lo (24h low)\n"
+        + "    [SWING UNIVERSE (Top 25 Pre-Scored Liquid Binance Crypto Perps — 1H/4H Structure & Order Flow)]\n"
+        + "    Fields: s, asset_class, p, mark_price, spread_pct, c (24h%), chg_15m_pct, chg_1h_pct, chg_4h_pct, rsi_1h, rsi_4h, ema21_1h, ema21_dist_pct, atr_1h_pct, adx_1h, rel_vol, v_m (vol M$), fr (funding%), oi_m (OI M$), book_ratio, whale_ls_ratio, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, hi (24h high), lo (24h low), pre_quant, best_side, best_mode\n"
         + f"    {json.dumps(top_candidates)}\n\n"
+        + f"    {live_news}\n\n"
         + f"    [USER DIRECTIVES]\n    {user_rules}\n\n"
         + f"    [RECENT POST-MORTEM LESSONS]\n    {lessons}\n\n"
         + """    Respond ONLY in strict JSON format:
@@ -1313,12 +1313,12 @@ def analyze_whale_microstructure_with_ai(market_universe: list, btc_regime: dict
        - Book_ratio > 2.5 near 24h lows is often fake bid support. Require negative funding and relative strength vs BTC before considering any long.
     3. MOMENTUM SHORTS:
        - When BTC is dumping, identify high OI tokens with positive funding and dropping prices (whales distributing into retail exit liquidity).
-    4. REVERSAL HARVEST:
-       - If an active position has top traders flipping against it or massive order book imbalance against it, recommend HARVEST_NOW or TIGHTEN_SL.
+    4. RUNNER PROTECTION:
+       - Default to `"verdict": "HOLD"` on active positions; never recommend `EXIT`, `REDUCE`, or `MOVE_STOP` on healthy winners below `+1.40%` PnL.
     5. WATCHLIST APPLICABILITY AUDIT:
-       - If a pending limit order has order flow or top trader ratios flipping adversely, recommend CANCEL_INVALID to free the slot. Otherwise, recommend KEEP.
+       - If a pending limit order has order flow or top trader ratios flipping adversely, recommend CANCEL to free the slot. Otherwise, recommend KEEP.
     6. BEARISH BTC PRESSURE RULE:
-       - IF `BTC 24h Change <= -0.8%`: Bearish pressure is active — target LIQUIDATION FLUSH SHORTS where retail/whale longs are trapped (while still obeying Rule 1 above).
+       - IF `-8.0% <= BTC 24h Change <= -0.8%`: Bearish pressure is active — target LIQUIDATION FLUSH SHORTS where retail/whale longs are trapped (while still obeying Rule 1 above). Never chase shorts if BTC already dumped < -8.0%.
 """
         + """    Respond ONLY in strict JSON:
     {
@@ -1431,51 +1431,50 @@ def analyze_scalp_opportunities_with_ai(market_universe: list, btc_regime: dict,
     ======================================================================
 """
         + f"    - Your responsibility is EXCLUSIVELY short-term **SCALP** setups (`SCALP TRADE`, 15m-90m horizon, ATR SL 0.90%-1.35%, TP1 +1.4R [30%] / TP2 +2.2R [35%] / TP3 +3.4R [35%], running on the {scan_mins}-minute cycle).\n"
-        + "    - The 20 coins below are pre-ranked from ~120 unique liquid Binance USD-M perps by deterministic `pre_quant` score (`best_side`). Prioritize coins with `pre_quant >= 0.72` and `best_side != \"NONE\"`.\n"
+        + "    - The 20 coins below are pre-ranked from ~120 unique liquid Binance USD-M crypto perps by deterministic `pre_quant` score (`best_side`).\n"
+        + "    - HARD SELECTION PREREQUISITE: You may ONLY select symbols where `pre_quant >= 0.72` AND `best_side != \"NONE\"`, and your `action` MUST match `best_side`. NEVER pick a symbol with `best_side == \"NONE\"`.\n"
         + "    - DO NOT propose slow multi-hour swing trades. A separate Swing/Macro prompt handles 1H/4H swings.\n"
         + f"    - Max concurrent cap is {MAX_CORRELATED_SCALPS_PER_SIDE} scalp(s) per direction alongside swing slots (max {MAX_CONCURRENT_POSITIONS} total slots).\n"
         + """
     ======================================================================
-    STRICT ANTI-FAKE-ANALYSIS, ATR-VS-SL & PROFIT-HUNTING RULES:
+    STRICT PRICE-ACTION PRIMACY, ATR-VS-SL & DISCIPLINED SELECTION RULES:
     ======================================================================
-    1. DATA GROUNDING: Cite ONLY exact values from the JSON payload (`p`, `vwap`, `ema9`, `chg_5m_pct`, `chg_15m_pct`, `rel_vol`, `spread_pct`, `atr_1h_pct`, `book_ratio`, `cvd_bias`, `rsi_1h`, `ema21_dist_pct`, `pre_quant`). Never invent S/R levels, order-flow claims, or patterns not in the payload.
+    1. DATA GROUNDING: Cite ONLY exact live Binance values from the JSON payload (`p`, `vwap`, `ema9`, `chg_5m_pct`, `chg_15m_pct`, `rel_vol`, `spread_pct`, `atr_1h_pct`, `book_ratio`, `cvd_bias`, `rsi_1h`, `ema21_dist_pct`, `pre_quant`). Never invent S/R levels, order-flow claims, or patterns not in the payload.
     2. CONTRADICTION BAN: NEVER rationalize a contradicting signal (e.g., never long with `cvd_bias == "NEGATIVE"`, never short with `cvd_bias == "POSITIVE"`).
     3. HARD ATR-VS-STOP-LOSS NOISE FILTER (CRITICAL):
        - STRICTLY DISQUALIFY any coin with `atr_1h_pct > 1.80` OR `atr_1h_pct < 0.45`. Scalp SL is capped at `0.90%-1.35%`; coins with 3%-9% 1H ATR suffer constant micro-wick stop-outs.
-       - Prioritize liquid majors/mid-caps (`v_m >= 20.0`, `0.55 <= atr_1h_pct <= 1.50`, `spread_pct <= 0.08`, `pre_quant >= 0.72`) where SL covers `~0.8x-1.6x` 1H ATR and follow-through can clear `0.10%` round-trip taker fees + spread to reach TP1/TP2/TP3.
+       - Prioritize liquid crypto majors/mid-caps (`v_m >= 20.0`, `0.55 <= atr_1h_pct <= 1.50`, `spread_pct <= 0.08`, `pre_quant >= 0.75`) where SL covers `~0.8x-1.6x` 1H ATR and follow-through clears `0.10%` round-trip taker fees + spread to reach TP1/TP2/TP3.
     4. SPOOFING FILTER: L2 `book_ratio` alone is insufficient without non-opposing CVD and price/candle confirmation (`p > vwap` or `fast_bull_rev` for LONG; `p < vwap` or `fast_bear_rev` for SHORT).
     5. MANDATORY THESIS CITATIONS: Every `scalp_thesis` MUST cite at least 3 exact supplied numeric values INCLUDING `atr_1h_pct` (e.g., `atr_1h_pct=0.78%, book_ratio=1.18, chg_15m=+0.42%, rel_vol=1.35, rsi_1h=54.1, cvd=POSITIVE`).
-    6. PROFIT-HUNTING PRIORITY: Actively identify the top `1 to 2` highest-EV, fastest-turnover scalp setups with `pre_quant >= 0.70`, clean 5m/15m velocity, healthy ATR geometry, and CVD alignment. Return `"HOLD"` with `[]` ONLY if zero setups pass the hard gates below.
+    6. ZERO FORCED TRADES: Select `0 to 2` highest-EV scalp setups ONLY from candidates with `pre_quant >= 0.72` and `best_side != "NONE"` that pass every hard gate below. If ZERO setups qualify cleanly, return `"action": "HOLD"` with `"scalp_setups": []`.
 
     [PORTFOLIO CAPITAL ANCHOR]
 """
         + f"    • Total Balance: ${cap_total:.2f} USD | Free Margin: ${cap_free:.2f} USD\n\n"
         + "    [BTC MACRO ANCHOR]\n"
         + f"    Regime: {btc_regime.get('regime')} | ADX: {btc_regime.get('adx')} | BTC 24h Change: {btc_24h_pct:+.2f}%\n\n"
-        + "    [SCALP MICROSTRUCTURE UNIVERSE (Top 20 Pre-Scored, ATR-Filtered Perps from ~120 Scanned)]\n"
-        + "    Fields: s, asset_class (CRYPTO|TRADFI), p, mark_price, spread_pct, c (24h%), chg_5m_pct, chg_15m_pct, vwap, ema9, ema20, swing_hi, swing_lo, v_m (vol M$), rel_vol, body_pct, u_wick_pct, l_wick_pct, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, fast_bull_rev, fast_bear_rev, book_ratio, whale_ls_ratio, rsi_1h, ema21_dist_pct, atr_1h_pct, hi (24h high), lo (24h low), pre_quant, best_side\n"
+        + "    [SCALP MICROSTRUCTURE UNIVERSE (Top 20 Pre-Scored, ATR-Filtered Crypto Perps from ~120 Scanned)]\n"
+        + "    Fields: s, asset_class, p, mark_price, spread_pct, c (24h%), chg_5m_pct, chg_15m_pct, vwap, ema9, ema20, swing_hi, swing_lo, v_m (vol M$), rel_vol, body_pct, u_wick_pct, l_wick_pct, cvd_bias (POSITIVE|NEGATIVE|NEUTRAL), completed_candle_sig, live_candle_sig, failed_breakdown, failed_breakout, fast_bull_rev, fast_bear_rev, book_ratio, whale_ls_ratio, rsi_1h, ema21_dist_pct, atr_1h_pct, hi (24h high), lo (24h low), pre_quant, best_side\n"
         + f"    {json.dumps(top_scalp_candidates)}\n\n"
         + """    HARD SCALP QUALIFICATION GATES (ALL MUST PASS):
     1. DEAD CHOP, EXTREME ATR, SPREAD & OVER-EXTENDED FILTER:
        - Disqualify dead chop (`rel_vol < 0.55` or `atr_1h_pct < 0.45`), extreme noise volatility (`atr_1h_pct > 1.80`), or wide spreads (`spread_pct > 0.10`).
        - Disqualify assets already up > +12% or down < -10% in 24h.
-    2. LONG SCALP (ALL REQUIRED):
+    2. LONG SCALP (ALL REQUIRED — ANTI-TOP-BUYING CALIBRATED):
        - `0.45 <= atr_1h_pct <= 1.80` AND `spread_pct <= 0.10`
        - `cvd_bias != "NEGATIVE"` AND `cvd_bias != "UNAVAILABLE"` AND `book_ratio >= 0.65` (prefer `>= 1.05`)
        - `p >= vwap` or `p >= ema9` or `fast_bull_rev == true`
-       - `35.0 <= rsi_1h <= 68.0` AND `chg_15m_pct <= 1.25` (NEVER chase a vertical 15m spike)
-       - `whale_ls_ratio <= 2.8` (never buy into crowded long liquidity traps)
+       - `40.0 <= rsi_1h <= 61.0` AND `chg_15m_pct <= 0.90` (STRICTLY NEVER buy overbought RSI > 61.0 or chase 15m spikes > +0.90%; if `BTC 24h >= +6.5%`, require `rsi_1h <= 58.0` AND `chg_15m_pct <= 0.70`)
+       - `whale_ls_ratio <= 2.6` (UNCONDITIONAL — never buy into crowded long liquidity traps)
        - `failed_breakout == false` AND `fast_bear_rev == false` AND `live_candle_sig != "LIVE_BEARISH_EXPANSION"`
     3. SHORT SCALP (ALL REQUIRED):
        - `0.45 <= atr_1h_pct <= 1.80` AND `spread_pct <= 0.10`
        - `cvd_bias != "POSITIVE"` AND `cvd_bias != "UNAVAILABLE"` AND `book_ratio <= 1.55` (prefer `<= 0.95`)
        - `p <= vwap` or `p <= ema9` or `fast_bear_rev == true`
-       - `32.0 <= rsi_1h <= 65.0` AND `chg_15m_pct >= -1.25` (NEVER chase a vertical 15m dump)
+       - `32.0 <= rsi_1h <= 60.0` AND `chg_15m_pct >= -1.00` (if `BTC 24h < -10.0%`, require `rsi_1h >= 38.0` to avoid shorting capitulation bottoms)
        - `whale_ls_ratio < 2.5`
        - `failed_breakdown == false` AND `fast_bull_rev == false` AND `live_candle_sig != "LIVE_BULLISH_EXPANSION"`
-    4. ASSET CLASS AWARENESS:
-       - If `asset_class == "TRADFI"`, judge purely by its own microstructure, `cvd_bias`, `book_ratio`, `atr_1h_pct`, and `rsi_1h` rather than BTC direction.
-    5. CONDITIONAL BTC REGIME SCALP DIRECTIVES (CRYPTO PAIRS — CHECK `BTC 24h Change` ABOVE):
+    4. CONDITIONAL BTC REGIME SCALP DIRECTIVES (CHECK `BTC 24h Change` ABOVE):
        - IF `BTC 24h Change < -0.4%` (BEARISH / RED BTC):
          * NEVER propose LONG scalps on falling CRYPTO altcoins (bid walls in red tape can be spoofed exit liquidity).
          * Prioritize SHORT scalps ONLY when `cvd_bias == "NEGATIVE"` or (`cvd_bias != "POSITIVE"` and `book_ratio <= 0.90`).
@@ -2181,6 +2180,9 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
             ema_high_band = min(2.8, max(1.8, atr_pct * 1.50)) / 100.0
 
             if act == "LONG":
+                if (not ALLOW_TRADFI_PERPS) and tradfi_asset:
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: TradFi perp disabled (ALLOW_TRADFI_PERPS=false).")
+                    continue
                 if cvd_bias in ("NEGATIVE", "UNAVAILABLE"):
                     log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: CVD {cvd_bias}.")
                     continue
@@ -2193,16 +2195,22 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                 if not tradfi_asset and btc_24h_pct < (-1.50 if is_scalp else -1.20):
                     log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Bearish BTC {btc_24h_pct:+.2f}%.")
                     continue
-                if not tradfi_asset and whale_ls > 2.8 and btc_24h_pct < 0.5:
-                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Whale Long Crowding Trap ({whale_ls:.2f}x).")
+                if whale_ls > 2.6:
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Whale Long Crowding Trap ({whale_ls:.2f}x > 2.6x).")
                     continue
 
                 if is_scalp:
                     if rel_vol < 0.55 or atr_pct < 0.45:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Dead Chop (RelVol={rel_vol:.2f}x, ATR={atr_pct:.2f}%).")
                         continue
-                    if chg_15m > 1.25:
-                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Chasing 15m spike ({chg_15m:+.2f}%).")
+                    if rsi_1h < 40.0 or rsi_1h > 61.0:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: RSI1H {rsi_1h:.1f} outside safe [40.0-61.0] anti-top band.")
+                        continue
+                    if chg_15m > 0.90:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Chasing 15m spike ({chg_15m:+.2f}% > +0.90%).")
+                        continue
+                    if not tradfi_asset and btc_24h_pct >= 6.5 and (rsi_1h > 58.0 or chg_15m > 0.70):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Late-pump BTC {btc_24h_pct:+.2f}% chase guard (RSI={rsi_1h:.1f}, 15m={chg_15m:+.2f}%).")
                         continue
                     if not (curr_price >= vwap_val or curr_price >= ema9_val or fast_bull_rev or failed_breakdown):
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Below VWAP/EMA9 without reversal.")
@@ -2211,10 +2219,13 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG scalp on {sym}: Heavy ask wall ({book_ratio}x < 0.65x).")
                         continue
                 elif is_sweep_mode:
-                    if rsi_1h > 54.0 or not (failed_breakdown or fast_bull_rev or "REJECTION" in completed_candle_sig):
-                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG sweep on {sym}: Missing sweep/rejection confirmation (RSI={rsi_1h:.1f}).")
+                    if rsi_1h < 36.0 or rsi_1h > 52.0 or cvd_bias != "POSITIVE" or not (failed_breakdown or fast_bull_rev or "BULLISH_REJECTION" in completed_candle_sig):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG sweep on {sym}: Missing sweep/rejection confirmation (RSI={rsi_1h:.1f}, CVD={cvd_bias}).")
                         continue
-                    if book_ratio < 0.65:
+                    if not tradfi_asset and btc_24h_pct < -3.0:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG sweep on {sym}: Knife-catching blocked during BTC {btc_24h_pct:+.2f}% selloff.")
+                        continue
+                    if book_ratio < 0.70:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG sweep on {sym}: Heavy ask wall ({book_ratio}x).")
                         continue
                 else:  # TREND_MOMENTUM Swing
@@ -2225,11 +2236,17 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                     if curr_price < (ema21_1h * (1.0 - ema_low_band)) or curr_price > (ema21_1h * (1.0 + ema_high_band)):
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Price outside ATR-scaled EMA21 band ({(curr_price-ema21_1h)/ema21_1h*100:+.2f}%).")
                         continue
-                    if rsi_1h < 44.0 or rsi_1h > 66.0 or rsi_4h < 44.0 or book_ratio < 0.65:
+                    if rsi_1h < 45.0 or rsi_1h > 60.0 or rsi_4h < 44.0 or book_ratio < 0.65:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Trend RSI/Book gate (RSI1H={rsi_1h:.1f}, RSI4H={rsi_4h:.1f}, Book={book_ratio}x).")
+                        continue
+                    if not tradfi_asset and btc_24h_pct >= 6.5 and rsi_1h > 57.0:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered LONG on {sym}: Late-pump BTC {btc_24h_pct:+.2f}% chase guard (RSI1H={rsi_1h:.1f}).")
                         continue
 
             elif act == "SHORT":
+                if (not ALLOW_TRADFI_PERPS) and tradfi_asset:
+                    log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: TradFi perp disabled (ALLOW_TRADFI_PERPS=false).")
+                    continue
                 if cvd_bias in ("POSITIVE", "UNAVAILABLE"):
                     log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: CVD {cvd_bias}.")
                     continue
@@ -2250,8 +2267,14 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                     if rel_vol < 0.55 or atr_pct < 0.45:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Dead Chop (RelVol={rel_vol:.2f}x, ATR={atr_pct:.2f}%).")
                         continue
-                    if chg_15m < -1.25:
+                    if rsi_1h < 32.0 or rsi_1h > 60.0:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: RSI1H {rsi_1h:.1f} outside [32.0-60.0].")
+                        continue
+                    if chg_15m < -1.00:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Chasing 15m dump ({chg_15m:+.2f}%).")
+                        continue
+                    if not tradfi_asset and btc_24h_pct < -10.0 and rsi_1h < 38.0:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Capitulation bottom short blocked (BTC {btc_24h_pct:+.2f}%, RSI={rsi_1h:.1f}).")
                         continue
                     if not (curr_price <= vwap_val or curr_price <= ema9_val or fast_bear_rev or failed_breakout):
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Above VWAP/EMA9 without bearish reversal.")
@@ -2260,13 +2283,19 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT scalp on {sym}: Heavy bid wall ({book_ratio}x > 1.55x).")
                         continue
                 elif is_sweep_mode:
-                    if rsi_1h < 46.0 or not (failed_breakout or fast_bear_rev or "REJECTION" in completed_candle_sig):
-                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT sweep on {sym}: Missing sweep/rejection confirmation (RSI={rsi_1h:.1f}).")
+                    if rsi_1h < 48.0 or rsi_1h > 66.0 or cvd_bias != "NEGATIVE" or not (failed_breakout or fast_bear_rev or "BEARISH_REJECTION" in completed_candle_sig):
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT sweep on {sym}: Missing sweep/rejection confirmation (RSI={rsi_1h:.1f}, CVD={cvd_bias}).")
                         continue
-                    if book_ratio > 1.55:
+                    if not tradfi_asset and btc_24h_pct > 3.5:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT sweep on {sym}: Counter-trend short blocked during BTC {btc_24h_pct:+.2f}% rally.")
+                        continue
+                    if book_ratio > 1.45:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT sweep on {sym}: Heavy bid wall ({book_ratio}x).")
                         continue
                 else:  # TREND_MOMENTUM Swing
+                    if not tradfi_asset and btc_24h_pct < -8.0:
+                        log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Post-crash BTC {btc_24h_pct:+.2f}% bottom-short guard.")
+                        continue
                     near_24h_bottom = bool(lo_24h > 0 and curr_price <= lo_24h * 1.010)
                     if near_24h_bottom and not (is_strong_trend and cvd_bias == "NEGATIVE"):
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Near 24h Low (${lo_24h:.4f}) without ADX>=25 breakdown volume.")
@@ -2274,7 +2303,7 @@ async def execute_unified_hourly_discovery_pipeline(context: ContextTypes.DEFAUL
                     if curr_price > (ema21_1h * (1.0 + ema_low_band)) or curr_price < (ema21_1h * (1.0 - ema_high_band)):
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Price outside ATR-scaled EMA21 band ({(curr_price-ema21_1h)/ema21_1h*100:+.2f}%).")
                         continue
-                    if rsi_1h < 39.0 or rsi_1h > 58.0 or rsi_4h > 58.0 or book_ratio > 1.55:
+                    if rsi_1h < 40.0 or rsi_1h > 58.0 or rsi_4h > 58.0 or book_ratio > 1.55:
                         log_event("INFO", "ALIGNMENT_GATE", f"Filtered SHORT on {sym}: Trend RSI/Book gate (RSI1H={rsi_1h:.1f}, RSI4H={rsi_4h:.1f}, Book={book_ratio}x).")
                         continue
 
