@@ -1316,3 +1316,4 @@ def export_monthly_report_csv() -> tuple:
 
     csv_data = output.getvalue().encode("utf-8")
     return csv_data, filename
+
