@@ -55,9 +55,9 @@ BINANCE_API_KEY = re.sub(r"\s+", "", get_env_str("BINANCE_API_KEY", ""))
 BINANCE_SECRET_KEY = re.sub(r"\s+", "", get_env_str("BINANCE_SECRET_KEY", ""))
 
 # Operational Cadence & Loops
-SCAN_INTERVAL_SECONDS = get_env_int("SCAN_INTERVAL_SECONDS", 900)  # 15-minute continuous capital turnover for maximum compounding
+SCAN_INTERVAL_SECONDS = get_env_int("SCAN_INTERVAL_SECONDS", 300)  # 5-minute high-frequency pullback scan cadence
 WATCH_INTERVAL_SECONDS = get_env_int("WATCH_INTERVAL_SECONDS", 8)
-PENDING_TTL_HOURS = get_env_int("PENDING_TTL_HOURS", 3)
+PENDING_TTL_HOURS = get_env_int("PENDING_TTL_HOURS", 1)
 
 # Trading Execution Mode & Limits
 # TRADING_MODE options: "LIVE" (Real Binance Futures), "TESTNET" (Binance Futures Testnet), "SIMULATION" (virtual alerts/tracking)
@@ -65,33 +65,33 @@ _raw_mode = get_env_str("TRADING_MODE", "") or get_env_str("MODE", "") or get_en
 TRADING_MODE = _raw_mode.upper()
 if TRADING_MODE not in ("LIVE", "TESTNET", "SIMULATION"):
     TRADING_MODE = "LIVE"
-POSITION_SIZE_MULTIPLIER = get_env_float("POSITION_SIZE_MULTIPLIER", 2.5)  # Halved margin multiplier (10% margin per slot)
-DEFAULT_LEVERAGE = max(get_env_int("DEFAULT_LEVERAGE", 6), 1)  # 6x swing leverage to prevent correlated account wipeouts
-SCALP_LEVERAGE = max(get_env_int("SCALP_LEVERAGE", 8), 1)    # 8x scalp leverage to balance turnover with controlled drawdown
-SCALP_ENTRY_TYPE = get_env_str("SCALP_ENTRY_TYPE", "MARKET").upper()  # MARKET by default so SL and TP brackets attach immediately on trade send
-TRADE_ENTRY_TYPE = get_env_str("TRADE_ENTRY_TYPE", "MARKET").upper()  # MARKET by default so SL and TP brackets attach immediately on trade send
-MAX_CORRELATED_POSITIONS_PER_SIDE = max(get_env_int("MAX_CORRELATED_POSITIONS_PER_SIDE", 2), 1)  # Cap same-direction exposure to 2 slots to avoid correlated wipeouts
-MAX_CORRELATED_SCALPS_PER_SIDE = max(get_env_int("MAX_CORRELATED_SCALPS_PER_SIDE", 1), 1)  # Cap same-direction scalps to 1 slot to cut correlated drawdown
+POSITION_SIZE_MULTIPLIER = get_env_float("POSITION_SIZE_MULTIPLIER", 1.5)  # Disciplined risk sizing (~0.8%-1.5% equity risk per SL)
+DEFAULT_LEVERAGE = max(get_env_int("DEFAULT_LEVERAGE", 4), 1)  # 4x swing leverage to prevent correlated drawdowns
+SCALP_LEVERAGE = max(get_env_int("SCALP_LEVERAGE", 5), 1)    # 5x scalp leverage for safe high-frequency compounding
+SCALP_ENTRY_TYPE = get_env_str("SCALP_ENTRY_TYPE", "LIMIT").upper()  # Maker LIMIT pullback entry (0.02% fee; stops chasing candle tops)
+TRADE_ENTRY_TYPE = get_env_str("TRADE_ENTRY_TYPE", "LIMIT").upper()  # Maker LIMIT pullback entry for cleaner fills & lower fees
+MAX_CORRELATED_POSITIONS_PER_SIDE = max(get_env_int("MAX_CORRELATED_POSITIONS_PER_SIDE", 2), 1)
+MAX_CORRELATED_SCALPS_PER_SIDE = max(get_env_int("MAX_CORRELATED_SCALPS_PER_SIDE", 2), 1)  # Allow up to 2 high-frequency scalp slots
 MAX_CONCURRENT_SAME_DIRECTION = max(get_env_int("MAX_CONCURRENT_SAME_DIRECTION", 2), 1)
 
 # Risk & Gate Parameters
-MIN_RRR = get_env_float("MIN_RRR", 1.8)
+MIN_RRR = get_env_float("MIN_RRR", 0.95)
 CONFIDENCE_THRESHOLD = get_env_float("CONFIDENCE_THRESHOLD", 0.70)
-MAX_24H_LOSS_THRESHOLD = get_env_float("MAX_24H_LOSS_THRESHOLD", -25.0)
-MAX_CONCURRENT_POSITIONS = max(get_env_int("MAX_CONCURRENT_POSITIONS", 3), 1)  # Cap total concurrent slots at 3 to keep total account leverage controlled
-MAX_DAILY_TRADES = get_env_int("MAX_DAILY_TRADES", 999999)  # Fully uncapped by default
-MAX_SCALP_ATR_1H_PCT = get_env_float("MAX_SCALP_ATR_1H_PCT", 1.80)  # Hard 1H ATR ceiling for scalps (prevents noise stop-outs on capped SL)
-MAX_SWING_ATR_1H_PCT = get_env_float("MAX_SWING_ATR_1H_PCT", 2.20)  # Hard 1H ATR ceiling for swings (ensures SL >= ~0.85x 1H ATR)
-SCAN_UNIVERSE_SIZE = max(get_env_int("SCAN_UNIVERSE_SIZE", 120), 35)  # Scan top 120 unique liquid Binance USD-M perps per cycle
-ALLOW_TRADFI_PERPS = get_env_bool("ALLOW_TRADFI_PERPS", False)  # Exclude Binance stock/ETF/commodity TradFi perps by default (24/7 crypto only)
+MAX_24H_LOSS_THRESHOLD = get_env_float("MAX_24H_LOSS_THRESHOLD", -3.5)  # Hard 24h loss circuit breaker (~3 full SL hits pauses bot 4h)
+MAX_CONCURRENT_POSITIONS = max(get_env_int("MAX_CONCURRENT_POSITIONS", 2), 1)  # Cap concurrent slots at 2 to prevent multi-slot wipeouts
+MAX_DAILY_TRADES = get_env_int("MAX_DAILY_TRADES", 999999)
+MAX_SCALP_ATR_1H_PCT = get_env_float("MAX_SCALP_ATR_1H_PCT", 1.60)  # Strict low-noise 1H ATR cap for tight high-win-rate scalps
+MAX_SWING_ATR_1H_PCT = get_env_float("MAX_SWING_ATR_1H_PCT", 2.00)
+SCAN_UNIVERSE_SIZE = max(get_env_int("SCAN_UNIVERSE_SIZE", 120), 35)
+ALLOW_TRADFI_PERPS = get_env_bool("ALLOW_TRADFI_PERPS", False)  # Exclude Binance stock/ETF/commodity TradFi perps (24/7 crypto only)
 ACCOUNT_BALANCE_SIMULATED = get_env_float("ACCOUNT_BALANCE_SIM", 10000.0)
 
 # Stagnation & Strategy Flags
-STAGNATION_MINS = get_env_float("STAGNATION_MINS", 180.0)
-STAGNATION_PNL_FLOOR = get_env_float("STAGNATION_PNL_FLOOR", -1.5)
-ENABLE_WHALE_SIGNALS = str(os.getenv("ENABLE_WHALE_SIGNALS", "false")).strip().lower() in ("1", "true", "yes", "on")  # Frozen: Focus on high-win-rate Scalp & Swing
+STAGNATION_MINS = get_env_float("STAGNATION_MINS", 150.0)
+STAGNATION_PNL_FLOOR = get_env_float("STAGNATION_PNL_FLOOR", -1.0)
+ENABLE_WHALE_SIGNALS = str(os.getenv("ENABLE_WHALE_SIGNALS", "false")).strip().lower() in ("1", "true", "yes", "on")  # Frozen: Focus on high-frequency Scalp & Swing
 WHALE_MIN_PROBABILITY = get_env_float("WHALE_MIN_PROBABILITY", 75.0)
-SCALP_MIN_PROBABILITY = get_env_float("SCALP_MIN_PROBABILITY", 70.0)
+SCALP_MIN_PROBABILITY = get_env_float("SCALP_MIN_PROBABILITY", 72.0)
 
 # Database Storage Path
 DATA_DIR = get_env_str("DATA_DIR", ".")
@@ -592,16 +592,32 @@ def safe_amount_to_precision(symbol: str, qty_contracts: float) -> float:
     except Exception:
         return min_qty
 
-def format_order_quantity(symbol: str, pos_size_usd: float, price: float) -> float:
+def get_symbol_min_notional(symbol: str) -> float:
+    """Return Binance USD-M Futures minimum notional cost for symbol (default $5.0)."""
     bridge = bridge_symbol_formats(symbol)
     target_sym = bridge["ccxt"]
-    if price <= 0:
+    try:
+        market = public_exchange.market(target_sym)
+        min_cost = float(market.get("limits", {}).get("cost", {}).get("min") or 5.0)
+        return max(min_cost, 5.0)
+    except Exception:
+        return 5.0
+
+def format_order_quantity(symbol: str, pos_size_usd: float, price: float, max_notional_cap: float = 0.0) -> float:
+    bridge = bridge_symbol_formats(symbol)
+    target_sym = bridge["ccxt"]
+    if price <= 0 or pos_size_usd <= 0:
         return 0.0
     raw_qty = pos_size_usd / price
     try:
         market = public_exchange.market(target_sym)
         min_qty = get_symbol_min_qty(target_sym)
         min_notional = float(market.get("limits", {}).get("cost", {}).get("min") or 5.0)
+        required_notional = max(min_notional * 1.05, min_qty * price)
+        # Safety Guard: Never silently inflate a small-account order into an oversized min-notional position (e.g. $105 BTC on $18 account)
+        if max_notional_cap > 0 and required_notional > max_notional_cap:
+            log_event("INFO", "BINANCE_SIZING", f"Skipping {target_sym}: min required notional ${required_notional:.2f} exceeds safe cap ${max_notional_cap:.2f}.")
+            return 0.0
         if (raw_qty * price) < min_notional:
             raw_qty = (min_notional * 1.05) / price
         if raw_qty < min_qty:
@@ -652,10 +668,12 @@ def place_binance_market_entry(symbol: str, side: str, qty_usd: float, leverage:
     lev = leverage if leverage is not None else DEFAULT_LEVERAGE
     try:
         set_symbol_leverage_and_margin(target_sym, lev)
-        # Fetch current price to estimate initial qty via public exchange
         ticker = public_exchange.fetch_ticker(target_sym)
         price = float(ticker.get("last") or ticker.get("close") or 1.0)
-        formatted_qty = format_order_quantity(target_sym, qty_usd, price)
+        formatted_qty = format_order_quantity(target_sym, qty_usd, price, max_notional_cap=qty_usd * 1.25)
+        if formatted_qty <= 0:
+            log_event("WARN", "BINANCE_MARKET_ENTRY", f"Skipped {target_sym}: min notional exceeds safe size (${qty_usd:.2f}).")
+            return {"id": "", "filled": 0.0, "price": 0.0}
         try:
             order = exchange.create_order(
                 symbol=target_sym,
@@ -665,37 +683,14 @@ def place_binance_market_entry(symbol: str, side: str, qty_usd: float, leverage:
             )
         except Exception as e_inner:
             if "-2019" in str(e_inner) or "margin is insufficient" in str(e_inner).lower():
-                # Auto-scale leverage up to 15x-20x and size to remaining free margin so 3rd/4th trades always succeed
-                boost_lev = max(lev, 15)
-                set_symbol_leverage_and_margin(target_sym, boost_lev)
-                cap = fetch_current_account_capital()
-                free_usd = float(cap.get("free", 0.0))
-                safe_qty_usd = min(qty_usd, free_usd * boost_lev * 0.40) if free_usd > 0.5 else 10.0
-                safe_qty_usd = max(safe_qty_usd, 6.0)
-                formatted_qty = format_order_quantity(target_sym, safe_qty_usd, price)
-                try:
-                    order = exchange.create_order(
-                        symbol=target_sym,
-                        type="MARKET",
-                        side=order_side,
-                        amount=formatted_qty
-                    )
-                except Exception:
-                    # Final minimum-notional ($12) fallback at 20x leverage (~$0.60 margin)
-                    set_symbol_leverage_and_margin(target_sym, 20)
-                    formatted_qty = format_order_quantity(target_sym, 12.0, price)
-                    order = exchange.create_order(
-                        symbol=target_sym,
-                        type="MARKET",
-                        side=order_side,
-                        amount=formatted_qty
-                    )
-            else:
-                raise e_inner
+                # SAFETY LAW: Never secretly escalate leverage to 15x-20x on insufficient margin — abort cleanly!
+                log_event("WARN", "BINANCE_MARKET_ENTRY", f"Insufficient margin (-2019) on {target_sym} at safe {lev}x leverage (${qty_usd:.2f}). Aborting order to protect account.")
+                return {"id": "", "filled": 0.0, "price": 0.0}
+            raise e_inner
         order_id = str(order.get("id"))
         filled_qty = float(order.get("filled") or formatted_qty)
         avg_price = float(order.get("average") or order.get("price") or price)
-        log_event("INFO", "BINANCE_MARKET_ENTRY", f"Filled MARKET {order_side.upper()} for {filled_qty} {target_sym} at ${avg_price:.6f} (ID: {order_id})")
+        log_event("INFO", "BINANCE_MARKET_ENTRY", f"Filled MARKET {order_side.upper()} for {filled_qty} {target_sym} at ${avg_price:.6f} ({lev}x, ID: {order_id})")
         return {"id": order_id, "filled": filled_qty, "price": avg_price}
     except Exception as e:
         log_event("ERROR", "BINANCE_MARKET_ENTRY", f"Market entry failed on {target_sym}: {e}")
@@ -711,26 +706,22 @@ def place_binance_entry_limit(symbol: str, side: str, qty_usd: float, price: flo
     try:
         set_symbol_leverage_and_margin(target_sym, lev)
         formatted_price = format_order_price(target_sym, price)
-        formatted_qty = format_order_quantity(target_sym, qty_usd, price)
+        formatted_qty = format_order_quantity(target_sym, qty_usd, price, max_notional_cap=qty_usd * 1.25)
+        if formatted_qty <= 0:
+            log_event("WARN", "BINANCE_ORDER", f"Skipped LIMIT {target_sym}: min notional exceeds safe size (${qty_usd:.2f}).")
+            return ""
         try:
             order = exchange.create_order(target_sym, "LIMIT", order_side, formatted_qty, formatted_price, {
                 "timeInForce": "GTC"
             })
         except Exception as e_inner:
             if "-2019" in str(e_inner) or "margin is insufficient" in str(e_inner).lower():
-                boost_lev = max(lev * 2, 12)
-                set_symbol_leverage_and_margin(target_sym, boost_lev)
-                cap = fetch_current_account_capital()
-                free_usd = float(cap.get("free", 0.0))
-                safe_qty_usd = min(qty_usd, free_usd * boost_lev * 0.45) if free_usd > 0 else (qty_usd * 0.5)
-                formatted_qty = format_order_quantity(target_sym, safe_qty_usd, price)
-                order = exchange.create_order(target_sym, "LIMIT", order_side, formatted_qty, formatted_price, {
-                    "timeInForce": "GTC"
-                })
-            else:
-                raise e_inner
+                # SAFETY LAW: Never secretly escalate leverage on insufficient margin — abort cleanly!
+                log_event("WARN", "BINANCE_ORDER", f"Insufficient margin (-2019) on LIMIT {target_sym} at safe {lev}x leverage (${qty_usd:.2f}). Aborting order to protect account.")
+                return ""
+            raise e_inner
         order_id = str(order.get("id"))
-        log_event("INFO", "BINANCE_ORDER", f"Placed {order_side.upper()} Limit for {formatted_qty} {target_sym} at ${formatted_price:.6f} (ID: {order_id})")
+        log_event("INFO", "BINANCE_ORDER", f"Placed Maker {order_side.upper()} Limit for {formatted_qty} {target_sym} at ${formatted_price:.6f} ({lev}x, ID: {order_id})")
         return order_id
     except Exception as e:
         log_event("ERROR", "BINANCE_ORDER", f"Entry limit failed on {target_sym}: {e}")
@@ -791,12 +782,11 @@ def place_binance_stop_loss(symbol: str, side: str, qty_contracts: float, stop_p
         log_event("ERROR", "BINANCE_SL", f"Stop loss order failed on {target_sym} at ${stop_price:.6f}: {e}")
         return ""
 
-def place_binance_take_profit(symbol: str, side: str, qty_contracts: float, tp_price: float) -> str:
+def place_binance_take_profit(symbol: str, side: str, qty_contracts: float, tp_price: float, allow_close_position: bool = False) -> str:
     if TRADING_MODE not in ("LIVE", "TESTNET"):
         return "SIMULATED_TP"
     bridge = bridge_symbol_formats(symbol)
     target_sym = bridge["ccxt"]
-    # If position is LONG, exit TP is SELL; if SHORT, exit TP is BUY
     order_side = "sell" if side.upper() == "LONG" else "buy"
     try:
         formatted_tp = format_order_price(target_sym, tp_price)
@@ -815,10 +805,10 @@ def place_binance_take_profit(symbol: str, side: str, qty_contracts: float, tp_p
                 }
             )
             order_id = str(order.get("id"))
-            log_event("INFO", "BINANCE_TP", f"Placed Resting Limit TP for {formatted_qty} {target_sym} at ${formatted_tp:.6f} (ID: {order_id})")
+            log_event("INFO", "BINANCE_TP", f"Placed Resting Maker Limit TP for {formatted_qty} {target_sym} at ${formatted_tp:.6f} (ID: {order_id})")
             return order_id
         except Exception:
-            # 2. Fallback to TAKE_PROFIT_MARKET (reduceOnly) if price crossed or resting limit qty was full
+            # 2. Fallback to TAKE_PROFIT_MARKET (reduceOnly) if price already crossed
             try:
                 order = exchange.create_order(
                     symbol=target_sym,
@@ -834,8 +824,10 @@ def place_binance_take_profit(symbol: str, side: str, qty_contracts: float, tp_p
                 order_id = str(order.get("id"))
                 log_event("INFO", "BINANCE_TP", f"Placed Conditional TP_MARKET for {formatted_qty} {target_sym} at ${formatted_tp:.6f} (ID: {order_id})")
                 return order_id
-            except Exception:
-                # 3. Fallback to TAKE_PROFIT_MARKET (closePosition) if entry is still pending
+            except Exception as e2:
+                if not allow_close_position:
+                    raise e2
+                # 3. Only use closePosition=True when explicitly closing 100% of position
                 order = exchange.create_order(
                     symbol=target_sym,
                     type="TAKE_PROFIT_MARKET",
@@ -854,60 +846,66 @@ def place_binance_take_profit(symbol: str, side: str, qty_contracts: float, tp_p
         log_event("WARN", "BINANCE_TP", f"Take profit order failed on {target_sym} at ${tp_price:.6f}: {e}")
         return ""
 
-def split_tp_quantities(symbol: str, total_qty: float) -> tuple:
-    """Split total_qty cleanly into (tp1_qty, tp2_qty, tp3_qty) at 30%/35%/35% respecting min lot and never exceeding total_qty."""
+def split_tp_quantities(symbol: str, total_qty: float, ref_price: float = 0.0) -> tuple:
+    """High-frequency small-win split: 70% at TP1 / 30% at TP2 / 0% TP3.
+    Automatically collapses to 100% at TP1 when position notional is small so Binance never rejects sub-min-notional partial orders."""
     bridge = bridge_symbol_formats(symbol)
     target_sym = bridge["ccxt"]
     min_qty = get_symbol_min_qty(target_sym)
+    min_notional = get_symbol_min_notional(target_sym)
     total_clamped = safe_amount_to_precision(target_sym, total_qty)
-    if total_clamped < (min_qty * 2.0):
-        return (total_clamped, 0.0, 0.0)
-    if total_clamped < (min_qty * 4.0):
-        tp1_q = safe_amount_to_precision(target_sym, total_clamped * 0.40)
-        rem = round(total_clamped - tp1_q, 8)
-        if rem < min_qty:
-            return (total_clamped, 0.0, 0.0)
-        tp2_q = safe_amount_to_precision(target_sym, rem)
-        if round(tp1_q + tp2_q, 8) > round(total_clamped, 8):
-            tp2_q = max(0.0, round(total_clamped - tp1_q, 8))
-        return (tp1_q, tp2_q, 0.0)
 
-    tp1_q = safe_amount_to_precision(target_sym, total_clamped * 0.30)
-    tp2_q = safe_amount_to_precision(target_sym, total_clamped * 0.35)
-    rem3 = round(total_clamped - tp1_q - tp2_q, 8)
-    if rem3 < min_qty:
-        rem2 = round(total_clamped - tp1_q, 8)
-        tp2_q = safe_amount_to_precision(target_sym, rem2) if rem2 >= min_qty else 0.0
-        return (tp1_q, tp2_q, 0.0)
-    tp3_q = safe_amount_to_precision(target_sym, rem3)
-    if round(tp1_q + tp2_q + tp3_q, 8) > round(total_clamped, 8):
-        adj3 = round(total_clamped - tp1_q - tp2_q, 8)
-        if adj3 >= min_qty:
-            tp3_q = safe_amount_to_precision(target_sym, adj3)
-        else:
-            tp3_q = 0.0
-    return (tp1_q, tp2_q, tp3_q)
+    # Check if 30% runner leg meets both min_qty and Binance min_notional ($5+ per leg)
+    if total_clamped < (min_qty * 3.5):
+        return (total_clamped, 0.0, 0.0)
+
+    tp1_q = safe_amount_to_precision(target_sym, total_clamped * 0.70)
+    rem2 = round(total_clamped - tp1_q, 8)
+    if rem2 < min_qty:
+        return (total_clamped, 0.0, 0.0)
+    tp2_q = safe_amount_to_precision(target_sym, rem2)
+    if round(tp1_q + tp2_q, 8) > round(total_clamped, 8):
+        tp2_q = max(0.0, round(total_clamped - tp1_q, 8))
+
+    if tp2_q < min_qty:
+        return (total_clamped, 0.0, 0.0)
+
+    # Enforce min_notional per leg on small accounts so every resting TP order actually sits on Binance's book
+    px = float(ref_price or 0.0)
+    if px <= 0.0:
+        try:
+            tkr = public_exchange.fetch_ticker(target_sym)
+            px = float(tkr.get("last") or tkr.get("close") or 0.0)
+        except Exception:
+            px = 0.0
+    if px > 0.0:
+        if (tp1_q * px) < (min_notional * 1.05) or (tp2_q * px) < (min_notional * 1.05):
+            return (total_clamped, 0.0, 0.0)
+
+    return (tp1_q, tp2_q, 0.0)
 
 def place_binance_tp_sl_brackets(
     symbol: str, side: str, qty_contracts: float, sl_price: float,
     t1_price: float, t2_price: float = 0.0, t3_price: float = 0.0
 ) -> dict:
-    """Immediately place Hard Stop-Loss and TP1/TP2/TP3 brackets on Binance when sending a trade."""
+    """Immediately place Hard Stop-Loss and High-Frequency 2-Leg (70%/30% or 100% TP1) Maker Limit brackets on Binance."""
     if TRADING_MODE not in ("LIVE", "TESTNET") or qty_contracts <= 0:
+        tp1_q, tp2_q, tp3_q = split_tp_quantities(symbol, qty_contracts, ref_price=t1_price)
         return {
             "sl_id": "SIMULATED_SL" if sl_price > 0 else "",
-            "tp1_id": "SIMULATED_TP1" if t1_price > 0 else "",
-            "tp2_id": "SIMULATED_TP2" if t2_price > 0 else "",
-            "tp3_id": "SIMULATED_TP3" if t3_price > 0 else "",
-            "tp1_qty": qty_contracts * 0.30,
-            "tp2_qty": qty_contracts * 0.35,
-            "tp3_qty": qty_contracts * 0.35,
+            "tp1_id": "SIMULATED_TP1" if (t1_price > 0 and tp1_q > 0) else "",
+            "tp2_id": "SIMULATED_TP2" if (t2_price > 0 and tp2_q > 0) else "",
+            "tp3_id": "",
+            "tp1_qty": tp1_q,
+            "tp2_qty": tp2_q,
+            "tp3_qty": tp3_q,
         }
-    tp1_q, tp2_q, tp3_q = split_tp_quantities(symbol, qty_contracts)
+    tp1_q, tp2_q, tp3_q = split_tp_quantities(symbol, qty_contracts, ref_price=t1_price)
+    is_full_tp1 = (tp2_q <= 0.0 and tp3_q <= 0.0)
     sl_id = place_binance_stop_loss(symbol, side, qty_contracts, sl_price) if sl_price > 0 else ""
-    tp1_id = place_binance_take_profit(symbol, side, tp1_q, t1_price) if (t1_price > 0 and tp1_q > 0) else ""
-    tp2_id = place_binance_take_profit(symbol, side, tp2_q, t2_price) if (t2_price > 0 and tp2_q > 0) else ""
-    tp3_id = place_binance_take_profit(symbol, side, tp3_q, t3_price) if (t3_price > 0 and tp3_q > 0) else ""
+    tp1_id = place_binance_take_profit(symbol, side, tp1_q, t1_price, allow_close_position=is_full_tp1) if (t1_price > 0 and tp1_q > 0) else ""
+    tp2_id = place_binance_take_profit(symbol, side, tp2_q, t2_price, allow_close_position=True) if (t2_price > 0 and tp2_q > 0) else ""
+    tp3_id = ""
     return {
         "sl_id": sl_id,
         "tp1_id": tp1_id,
