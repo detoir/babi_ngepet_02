@@ -216,7 +216,7 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
         if stage == 0:
             created_at = parse_database_timestamp(item["timestamp"])
             minutes_pending = (utc_now() - created_at).total_seconds() / 60.0
-            pending_limit_mins = 45.0 if is_scalp_trade else (PENDING_TTL_HOURS * 60.0)
+            pending_limit_mins = 30.0 if is_scalp_trade else (PENDING_TTL_HOURS * 60.0)
 
             # Check fill FIRST before expiring so a filled order is never wrongly marked EXPIRED
             is_entry_touched = (curr_price <= entry) if act == "LONG" else (curr_price >= entry)
@@ -292,42 +292,43 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                 if executed_qty <= 0:
                     executed_qty = format_order_quantity(sym, pos_size_usd, entry)
 
-                # Ensure Hard Stop-Loss and Resting Limit TP1/TP2/TP3 are all placed on Binance
+                # Ensure Hard Stop-Loss and High-Frequency Resting Limit TP1/TP2 are placed on Binance
                 new_sl_id = sl_order_id
                 new_tp1_id = tp1_order_id
                 new_tp2_id = tp2_order_id
-                new_tp3_id = tp3_order_id
+                new_tp3_id = ""
+                tp1_q_disp, tp2_q_disp, _ = split_tp_quantities(sym, executed_qty, ref_price=t1)
+                is_full_tp1 = (tp2_q_disp <= 0.0)
                 if TRADING_MODE in ("LIVE", "TESTNET") and executed_qty > 0:
-                    tp1_q, tp2_q, tp3_q = split_tp_quantities(sym, executed_qty)
                     if not new_sl_id:
                         new_sl_id = await asyncio.to_thread(place_binance_stop_loss, sym, act, executed_qty, current_sl)
-                    if not new_tp1_id and t1 > 0 and tp1_q > 0:
-                        new_tp1_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp1_q, t1)
-                    if not new_tp2_id and t2 > 0 and tp2_q > 0:
-                        new_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp2_q, t2)
-                    if not new_tp3_id and t3 > 0 and tp3_q > 0:
-                        new_tp3_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp3_q, t3)
+                    if not new_tp1_id and t1 > 0 and tp1_q_disp > 0:
+                        new_tp1_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp1_q_disp, t1, is_full_tp1)
+                    if not new_tp2_id and t2 > 0 and tp2_q_disp > 0:
+                        new_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp2_q_disp, t2, True)
 
                 with get_db_connection() as conn:
                     conn.execute("""
                         UPDATE watched_signals 
-                        SET stage = 1, entry_limit = ?, highest_favorable_price = ?, executed_qty = ?, remaining_ratio = 1.0, partial_realized_pnl = 0.0, binance_sl_order_id = ?, binance_tp1_id = ?, binance_tp2_id = ?, binance_tp3_id = ?, timestamp = CURRENT_TIMESTAMP, last_updated = CURRENT_TIMESTAMP 
+                        SET stage = 1, entry_limit = ?, highest_favorable_price = ?, executed_qty = ?, remaining_ratio = 1.0, partial_realized_pnl = 0.0, binance_sl_order_id = ?, binance_tp1_id = ?, binance_tp2_id = ?, binance_tp3_id = '', timestamp = CURRENT_TIMESTAMP, last_updated = CURRENT_TIMESTAMP 
                         WHERE id = ?
-                    """, (entry, entry, executed_qty, new_sl_id, new_tp1_id, new_tp2_id, new_tp3_id, w_id))
+                    """, (entry, entry, executed_qty, new_sl_id, new_tp1_id, new_tp2_id, w_id))
 
                 if is_scalp_trade:
                     speed_badge = "⚡ SCALP SNIPER"
                     tp_display = (
-                        f"   • TP1 (30% Size): <code>${t1:.6f}</code> (+1.4R) {'✅' if new_tp1_id else ''}\n"
-                        f"   • TP2 (35% Size): <code>${t2:.6f}</code> (+2.2R) {'✅' if new_tp2_id else ''}\n"
-                        f"   • TP3 (35% Size): <code>${t3:.6f}</code> (+3.4R) {'✅' if new_tp3_id else ''}"
+                        f"   • TP1 (100% Full Bank): <code>${t1:.6f}</code> (+0.95R) {'✅' if new_tp1_id else ''}"
+                        if is_full_tp1 else
+                        f"   • TP1 (70% Fast Bank): <code>${t1:.6f}</code> (+0.95R) {'✅' if new_tp1_id else ''}\n"
+                        f"   • TP2 (30% Runner): <code>${t2:.6f}</code> (+1.65R) {'✅' if new_tp2_id else ''}"
                     )
                 else:
                     speed_badge = "🚀 FAST TRADE" if speed_tag == "FAST TRADE" else "⏳ SLOW TRADE"
                     tp_display = (
-                        f"   • TP1 (30% Size): <code>${t1:.6f}</code> (+1.3R) {'✅' if new_tp1_id else ''}\n"
-                        f"   • TP2 (35% Size): <code>${t2:.6f}</code> (+2.2R) {'✅' if new_tp2_id else ''}\n"
-                        f"   • TP3 (35% Size): <code>${t3:.6f}</code> (+3.5R) {'✅' if new_tp3_id else ''}"
+                        f"   • TP1 (100% Full Bank): <code>${t1:.6f}</code> (+1.05R) {'✅' if new_tp1_id else ''}"
+                        if is_full_tp1 else
+                        f"   • TP1 (70% Fast Bank): <code>${t1:.6f}</code> (+1.05R) {'✅' if new_tp1_id else ''}\n"
+                        f"   • TP2 (30% Runner): <code>${t2:.6f}</code> (+1.85R) {'✅' if new_tp2_id else ''}"
                     )
 
                 exec_mode_tag = f"🤖 [AUTO-{TRADING_MODE}]" if TRADING_MODE in ("LIVE", "TESTNET") else "📋 [SIMULATION]"
@@ -457,35 +458,28 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                         log_event("INFO", "SL_SAFETY_GUARD", f"Recovered and bound live Stop-Loss {recovered_sl_id} for {sym}")
 
                 if executed_qty > 0 and stage == 1:
-                    tp1_q, tp2_q, tp3_q = split_tp_quantities(sym, executed_qty)
+                    tp1_q, tp2_q, _ = split_tp_quantities(sym, executed_qty, ref_price=t1)
+                    is_full_tp1 = (tp2_q <= 0.0)
                     if (not tp1_order_id or tp1_order_id.startswith("SIMULATED")) and t1 > 0 and tp1_q > 0:
-                        recovered_tp1_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp1_q, t1)
+                        recovered_tp1_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp1_q, t1, is_full_tp1)
                         if recovered_tp1_id:
                             tp1_order_id = recovered_tp1_id
                             with get_db_connection() as conn_tp:
                                 conn_tp.execute("UPDATE watched_signals SET binance_tp1_id = ? WHERE id = ?", (recovered_tp1_id, w_id))
                     if (not tp2_order_id or tp2_order_id.startswith("SIMULATED")) and t2 > 0 and tp2_q > 0:
-                        recovered_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp2_q, t2)
+                        recovered_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp2_q, t2, True)
                         if recovered_tp2_id:
                             tp2_order_id = recovered_tp2_id
                             with get_db_connection() as conn_tp2:
                                 conn_tp2.execute("UPDATE watched_signals SET binance_tp2_id = ? WHERE id = ?", (recovered_tp2_id, w_id))
-                    if (not tp3_order_id or tp3_order_id.startswith("SIMULATED")) and t3 > 0 and tp3_q > 0:
-                        recovered_tp3_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp3_q, t3)
-                        if recovered_tp3_id:
-                            tp3_order_id = recovered_tp3_id
-                            with get_db_connection() as conn_tp3:
-                                conn_tp3.execute("UPDATE watched_signals SET binance_tp3_id = ? WHERE id = ?", (recovered_tp3_id, w_id))
                 elif executed_qty > 0 and stage == 2 and (not tp2_order_id or tp2_order_id.startswith("SIMULATED")) and t2 > 0:
-                    min_lot = get_symbol_min_qty(sym)
-                    tp2_q = executed_qty if (executed_qty * 0.50) < min_lot else (executed_qty * 0.50)
-                    recovered_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp2_q, t2)
+                    recovered_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, executed_qty, t2, True)
                     if recovered_tp2_id:
                         tp2_order_id = recovered_tp2_id
                         with get_db_connection() as conn_tp2:
                             conn_tp2.execute("UPDATE watched_signals SET binance_tp2_id = ? WHERE id = ?", (recovered_tp2_id, w_id))
                 elif executed_qty > 0 and stage == 3 and (not tp3_order_id or tp3_order_id.startswith("SIMULATED")) and t3 > 0:
-                    recovered_tp3_id = await asyncio.to_thread(place_binance_take_profit, sym, act, executed_qty, t3)
+                    recovered_tp3_id = await asyncio.to_thread(place_binance_take_profit, sym, act, executed_qty, t3, True)
                     if recovered_tp3_id:
                         tp3_order_id = recovered_tp3_id
                         with get_db_connection() as conn_tp3:
@@ -510,29 +504,29 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
             is_sideways = ("NEUTRAL" in coin_trend_str or "CONSOLIDATION" in coin_trend_str or speed_tag == "SWEEP_REVERSION")
 
             if is_scalp_trade:
-                regime_label = "⚡ HIGH-SPEED SCALP SNIPER"
-                reversal_min_gain = 1.85      # Let scalps hit TP1 (+1.4R) cleanly before reversal harvest engages
-                reversal_pullback_threshold = 0.75  # Avoid clipping runners on normal micro-retracements
-                stagnation_limit_mins = 90.0
+                regime_label = "⚡ HIGH-FREQ SMALL-WIN SCALP"
+                reversal_min_gain = 1.45
+                reversal_pullback_threshold = 0.60
+                stagnation_limit_mins = 120.0
             elif is_weekend:
                 regime_label = "WEEKEND ANOMALY"
-                reversal_min_gain = 1.75
-                reversal_pullback_threshold = 0.75
-                stagnation_limit_mins = 90.0
+                reversal_min_gain = 1.45
+                reversal_pullback_threshold = 0.65
+                stagnation_limit_mins = 120.0
             elif is_sideways:
                 regime_label = "SIDEWAYS CHOP"
-                reversal_min_gain = 1.90
-                reversal_pullback_threshold = 0.85
-                stagnation_limit_mins = 120.0
+                reversal_min_gain = 1.55
+                reversal_pullback_threshold = 0.70
+                stagnation_limit_mins = 135.0
             else:
                 regime_label = "TRENDING MOMENTUM"
-                reversal_min_gain = 2.40      # Give trending swings breathing room to run into TP2/TP3
-                reversal_pullback_threshold = 1.10
-                stagnation_limit_mins = STAGNATION_MINS  # 180.0
+                reversal_min_gain = 1.80
+                reversal_pullback_threshold = 0.85
+                stagnation_limit_mins = STAGNATION_MINS  # 150.0
 
             # ------------------------------------------------------------------
-            # STEP 3.1: TAKE-PROFIT EXECUTION (Check Resting Binance TP Orders & Targets FIRST)
-            # Scale out: 30% at TP1 -> 35% at TP2 -> 35% at TP3 (or 100% at TP1 if position is minimum lot)
+            # STEP 3.1: HIGH-FREQUENCY SMALL-WIN TAKE-PROFIT EXECUTION
+            # Scale out: 70% fast bank at TP1 -> remaining 30% closes 100% at TP2 (or 100% full bank at TP1 on small accounts)
             # ------------------------------------------------------------------
             if stage == 1:
                 tp1_order_filled = False
@@ -546,27 +540,28 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
 
                 hit_t1 = tp1_order_filled or ((curr_price >= t1) if act == "LONG" else (curr_price <= t1))
                 if hit_t1:
-                    min_lot = get_symbol_min_qty(sym)
-                    tp1_q_est, tp2_q_est, _ = split_tp_quantities(sym, executed_qty)
+                    tp1_q_est, tp2_q_est, _ = split_tp_quantities(sym, executed_qty, ref_price=t1)
                     is_single_min_lot = (executed_qty > 0 and tp2_q_est <= 0.0)
-                    tp1_close_ratio = 1.0 if is_single_min_lot else 0.30
+                    tp1_close_ratio = 1.0 if is_single_min_lot else 0.70
 
+                    # Lower fee allowance (0.06%) when TP filled via Maker Limit vs 0.10% market fallback
+                    leg_fee = 0.06 if tp1_order_filled else ROUND_TRIP_FEE_PCT
                     raw_leg_pnl = ((tp1_fill_price - entry) / entry * 100.0) if act == "LONG" else ((entry - tp1_fill_price) / entry * 100.0)
-                    net_leg_pnl = raw_leg_pnl - ROUND_TRIP_FEE_PCT
+                    net_leg_pnl = raw_leg_pnl - leg_fee
                     closed_fraction = round(remaining_ratio * tp1_close_ratio, 4)
                     tp1_gain = round(closed_fraction * net_leg_pnl, 4)
                     new_partial_pnl = round(partial_realized_pnl + tp1_gain, 4)
                     new_remaining_ratio = round(max(0.0, remaining_ratio - closed_fraction), 4)
 
                     if is_single_min_lot or new_remaining_ratio <= 0.0:
-                        # Entire min-lot position closed at TP1
                         for oid in (sl_order_id, tp2_order_id, tp3_order_id):
                             if oid:
                                 await asyncio.to_thread(cancel_binance_order, sym, oid)
                         if TRADING_MODE in ("LIVE", "TESTNET"):
                             if not tp1_order_filled and tp1_order_id:
                                 await asyncio.to_thread(cancel_binance_order, sym, tp1_order_id)
-                            await asyncio.to_thread(emergency_binance_market_close, sym, act, executed_qty)
+                            if not tp1_order_filled:
+                                await asyncio.to_thread(emergency_binance_market_close, sym, act, executed_qty)
                         final_pnl = round(new_partial_pnl, 2)
                         with get_db_connection() as conn:
                             conn.execute("""
@@ -575,18 +570,18 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                                 WHERE id = ?
                             """, (final_pnl, w_id))
                         msg = (
-                            f"🎯 <b>TP 1 HIT — FULL MIN-LOT POSITION BANKED</b>\n\n"
+                            f"🎯 <b>TP 1 HIT — 100% FAST WIN BANKED!</b>\n\n"
                             f"• <b>Contract:</b> <code>{sym}</code> ({act})\n"
                             f"• <b>Fill Price:</b> ${tp1_fill_price:.6f} (<code>{net_leg_pnl:+.2f}% net</code>)\n"
                             f"• <b>Total Net Realized PnL:</b> <code>{final_pnl:+.2f}%</code>\n"
-                            f"🤖 <b>Position closed at TP1 (single minimum lot contract).</b>"
+                            f"🤖 <b>Full position banked cleanly at TP1. Slot freed for next setup.</b>"
                         )
                         await send_telegram_alert(session, msg)
                         continue
 
                     stage = 2
-                    # Move SL to Break-Even + 0.30% (covers 0.10% fees + 0.20% net profit floor on runner)
-                    be_sl = round(entry * 1.0030, 6) if act == "LONG" else round(entry * 0.9970, 6)
+                    # Lock remaining 30% runner at Break-Even + 0.15% (guaranteed green trade!)
+                    be_sl = round(entry * 1.0015, 6) if act == "LONG" else round(entry * 0.9985, 6)
                     new_sl_target = max(current_sl, be_sl) if act == "LONG" else min(current_sl, be_sl)
 
                     new_tp2_id = tp2_order_id
@@ -600,15 +595,14 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                             await asyncio.to_thread(cancel_binance_order, sym, sl_order_id)
                         remaining_qty = max(0.0, round(executed_qty - close_qty, 8))
                         new_sl_id = await asyncio.to_thread(place_binance_stop_loss, sym, act, remaining_qty, new_sl_target)
-                        if not new_tp2_id:
-                            tp2_qty = remaining_qty if (remaining_qty * 0.50) < min_lot else (remaining_qty * 0.50)
-                            new_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, tp2_qty, t2)
+                        if not new_tp2_id and remaining_qty > 0:
+                            new_tp2_id = await asyncio.to_thread(place_binance_take_profit, sym, act, remaining_qty, t2, True)
                     else:
                         remaining_qty = executed_qty * (1.0 - tp1_close_ratio) if executed_qty > 0 else 0.0
                         new_sl_id = sl_order_id
 
                     current_sl = new_sl_target
-                    tag_current = "🎯 TP1_LOCKED"
+                    tag_current = "🎯 TP1_70%_BANKED"
                     with get_db_connection() as conn:
                         conn.execute("""
                             UPDATE watched_signals 
@@ -622,16 +616,16 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                     sl_order_id = new_sl_id
                     tp1_order_id = ""
                     tp2_order_id = new_tp2_id
-                    tp1_badge = "(+1.4R SCALP TP1)" if is_scalp_trade else "(+1.3R)"
+                    tp1_badge = "(+0.95R FAST SCALP)" if is_scalp_trade else "(+1.05R)"
                     msg = (
-                        f"🎯 <b>TP 1 HIT {tp1_badge} — 30% POSITION BANKED</b>\n\n"
+                        f"🎯 <b>TP 1 HIT {tp1_badge} — 70% POSITION BANKED!</b>\n\n"
                         f"• <b>Contract:</b> <code>{sym}</code> ({act})\n"
                         f"• <b>Fill Price:</b> ${tp1_fill_price:.6f} (<code>{net_leg_pnl:+.2f}% net</code>)\n"
                         f"• <b>Banked on Leg:</b> <code>+{tp1_gain:.2f}%</code>\n\n"
                         f"🤖 <b>AUTOMATED ACTIONS EXECUTED:</b>\n"
-                        f"1. <b>Closed 30% of position</b> on Binance.\n"
-                        f"2. <b>Locked Stop-Loss at: ${current_sl:.6f}</b>.\n"
-                        f"3. <b>Active Limit TP2 at: ${t2:.6f}</b>."
+                        f"1. <b>Banked 70% of position</b> on Binance.\n"
+                        f"2. <b>Locked Break-Even SL at: ${current_sl:.6f}</b> (zero-loss runner).\n"
+                        f"3. <b>Final 30% TP2 Limit at: ${t2:.6f}</b>."
                     )
                     await send_telegram_alert(session, msg)
                     continue
@@ -648,85 +642,34 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
 
                 hit_t2 = tp2_order_filled or ((curr_price >= t2) if act == "LONG" else (curr_price <= t2))
                 if hit_t2:
-                    min_lot = get_symbol_min_qty(sym)
-                    is_single_min_lot = (executed_qty > 0 and (executed_qty * 0.50) < min_lot)
-                    tp2_close_ratio = 1.0 if is_single_min_lot else 0.50
-
+                    # Close 100% of the remaining 30% runner at TP2 cleanly (no dangling TP3)
+                    leg_fee = 0.06 if tp2_order_filled else ROUND_TRIP_FEE_PCT
                     raw_leg_pnl = ((tp2_fill_price - entry) / entry * 100.0) if act == "LONG" else ((entry - tp2_fill_price) / entry * 100.0)
-                    net_leg_pnl = raw_leg_pnl - ROUND_TRIP_FEE_PCT
-                    closed_fraction = round(remaining_ratio * tp2_close_ratio, 4)
-                    tp2_gain = round(closed_fraction * net_leg_pnl, 4)
-                    new_partial_pnl = round(partial_realized_pnl + tp2_gain, 4)
-                    new_remaining_ratio = round(max(0.0, remaining_ratio - closed_fraction), 4)
+                    net_leg_pnl = raw_leg_pnl - leg_fee
+                    tp2_gain = round(remaining_ratio * net_leg_pnl, 4)
+                    final_pnl = round(partial_realized_pnl + tp2_gain, 2)
 
-                    if is_single_min_lot or new_remaining_ratio <= 0.0:
-                        for oid in (sl_order_id, tp1_order_id, tp3_order_id):
-                            if oid:
-                                await asyncio.to_thread(cancel_binance_order, sym, oid)
-                        if TRADING_MODE in ("LIVE", "TESTNET"):
-                            if not tp2_order_filled and tp2_order_id:
-                                await asyncio.to_thread(cancel_binance_order, sym, tp2_order_id)
-                            await asyncio.to_thread(emergency_binance_market_close, sym, act, executed_qty)
-                        final_pnl = round(new_partial_pnl, 2)
-                        with get_db_connection() as conn:
-                            conn.execute("""
-                                UPDATE watched_signals 
-                                SET status = 'COMPLETED', realized_pnl = ?, remaining_ratio = 0.0, binance_tp2_id = '', binance_tp3_id = '', binance_sl_order_id = '', exit_reason = 'TP2_FULL_TARGET', movement_tag = '🎯🎯 TP2_COMPLETE', last_updated = CURRENT_TIMESTAMP 
-                                WHERE id = ?
-                            """, (final_pnl, w_id))
-                        msg = (
-                            f"🎯🎯 <b>TP 2 HIT — POSITION COMPLETE!</b>\n\n"
-                            f"• <b>Contract:</b> <code>{sym}</code> ({act})\n"
-                            f"• <b>Fill Price:</b> ${tp2_fill_price:.6f}\n"
-                            f"• <b>Total Net Realized PnL:</b> <code>{final_pnl:+.2f}%</code>"
-                        )
-                        await send_telegram_alert(session, msg)
-                        continue
-
-                    stage = 3
-                    new_sl_target = max(current_sl, t1) if act == "LONG" else min(current_sl, t1)
-
-                    new_tp3_id = tp3_order_id
-                    if TRADING_MODE in ("LIVE", "TESTNET") and executed_qty > 0:
-                        tp2_qty = float(tp2_info.get("filled") or 0.0) if (tp2_order_filled and float(tp2_info.get("filled") or 0.0) > 0) else safe_amount_to_precision(sym, executed_qty * 0.50)
+                    for oid in (sl_order_id, tp1_order_id, tp3_order_id):
+                        if oid:
+                            await asyncio.to_thread(cancel_binance_order, sym, oid)
+                    if TRADING_MODE in ("LIVE", "TESTNET"):
+                        if not tp2_order_filled and tp2_order_id:
+                            await asyncio.to_thread(cancel_binance_order, sym, tp2_order_id)
                         if not tp2_order_filled:
-                            if tp2_order_id:
-                                await asyncio.to_thread(cancel_binance_order, sym, tp2_order_id)
-                            await asyncio.to_thread(emergency_binance_market_close, sym, act, tp2_qty)
-                        if sl_order_id:
-                            await asyncio.to_thread(cancel_binance_order, sym, sl_order_id)
-                        remaining_qty = max(0.0, round(executed_qty - tp2_qty, 8))
-                        new_sl_id = await asyncio.to_thread(place_binance_stop_loss, sym, act, remaining_qty, new_sl_target)
-                        if not new_tp3_id:
-                            new_tp3_id = await asyncio.to_thread(place_binance_take_profit, sym, act, remaining_qty, t3)
-                    else:
-                        remaining_qty = executed_qty * 0.50 if executed_qty > 0 else 0.0
-                        new_sl_id = sl_order_id
+                            await asyncio.to_thread(emergency_binance_market_close, sym, act, executed_qty)
 
-                    current_sl = new_sl_target
-                    tag_current = "🎯🎯 TP2_LOCKED"
                     with get_db_connection() as conn:
                         conn.execute("""
                             UPDATE watched_signals 
-                            SET stage = 3, current_sl = ?, binance_sl_order_id = ?, binance_tp2_id = '', binance_tp3_id = ?, executed_qty = ?, remaining_ratio = ?, partial_realized_pnl = ?, highest_favorable_price = ?, movement_tag = ?, last_updated = CURRENT_TIMESTAMP 
+                            SET status = 'COMPLETED', realized_pnl = ?, remaining_ratio = 0.0, binance_tp1_id = '', binance_tp2_id = '', binance_tp3_id = '', binance_sl_order_id = '', exit_reason = 'TP2_FULL_TARGET', movement_tag = '🏆 TP2_COMPLETE', last_updated = CURRENT_TIMESTAMP 
                             WHERE id = ?
-                        """, (current_sl, new_sl_id, new_tp3_id, remaining_qty, new_remaining_ratio, new_partial_pnl, updated_high_fav, tag_current, w_id))
-
-                    executed_qty = remaining_qty
-                    remaining_ratio = new_remaining_ratio
-                    partial_realized_pnl = new_partial_pnl
-                    sl_order_id = new_sl_id
-                    tp2_order_id = ""
-                    tp3_order_id = new_tp3_id
+                        """, (final_pnl, w_id))
                     msg = (
-                        f"🎯🎯 <b>TP 2 HIT (+2.2R) — 65% TOTAL POSITION BANKED</b>\n\n"
+                        f"🏆 <b>TP 2 HIT — FULL TRADE COMPLETE!</b>\n\n"
                         f"• <b>Contract:</b> <code>{sym}</code> ({act})\n"
                         f"• <b>Fill Price:</b> ${tp2_fill_price:.6f} (<code>{net_leg_pnl:+.2f}% net</code>)\n"
-                        f"• <b>Banked on Leg:</b> <code>+{tp2_gain:.2f}%</code>\n\n"
-                        f"🤖 <b>AUTOMATED ACTIONS EXECUTED:</b>\n"
-                        f"1. <b>Closed 50% of remaining</b> on Binance.\n"
-                        f"2. <b>Trailed Stop-Loss to TP1: ${current_sl:.6f}</b>.\n"
-                        f"3. <b>Active Limit TP3 at: ${t3:.6f}</b>."
+                        f"• <b>Total Net Realized PnL:</b> <code>{final_pnl:+.2f}%</code>\n"
+                        f"🤖 <b>Final 30% runner banked on Binance. Slot freed!</b>"
                     )
                     await send_telegram_alert(session, msg)
                     continue
@@ -778,26 +721,19 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
             floor_label = None
 
             if is_scalp_trade:
-                if peak_gain_pct >= 2.60 and pnl_approx >= 2.00:
-                    target_floor_sl = round(entry * 1.0150, 6) if act == "LONG" else round(entry * 0.9850, 6)
-                    floor_label = "🔒 SCALP_FLOOR_+1.50%"
-                elif peak_gain_pct >= 2.00 and pnl_approx >= 1.45:
-                    target_floor_sl = round(entry * 1.0090, 6) if act == "LONG" else round(entry * 0.9910, 6)
-                    floor_label = "🔒 SCALP_FLOOR_+0.90%"
-                elif peak_gain_pct >= 1.60 and pnl_approx >= 1.15:
-                    # Activate BE shield only after clearing ~85% of the run to TP1 (+1.4R) so normal pullbacks don't clip winners at +0.18%
-                    target_floor_sl = round(entry * 1.0025, 6) if act == "LONG" else round(entry * 0.9975, 6)
-                    floor_label = "🛡️ SCALP_PROFIT_SHIELD_+0.25%"
+                if peak_gain_pct >= 1.60 and pnl_approx >= 1.25:
+                    target_floor_sl = round(entry * 1.0085, 6) if act == "LONG" else round(entry * 0.9915, 6)
+                    floor_label = "🔒 SCALP_FLOOR_+0.85%"
+                elif peak_gain_pct >= 1.25 and pnl_approx >= 0.90:
+                    target_floor_sl = round(entry * 1.0020, 6) if act == "LONG" else round(entry * 0.9980, 6)
+                    floor_label = "🛡️ SCALP_PROFIT_SHIELD_+0.20%"
             else:
-                if peak_gain_pct >= 2.90 and pnl_approx >= 2.25:
-                    target_floor_sl = round(entry * 1.0175, 6) if act == "LONG" else round(entry * 0.9825, 6)
-                    floor_label = "🔒 PROFIT_FLOOR_+1.75%"
-                elif peak_gain_pct >= 2.20 and pnl_approx >= 1.60:
-                    target_floor_sl = round(entry * 1.0105, 6) if act == "LONG" else round(entry * 0.9895, 6)
-                    floor_label = "🔒 PROFIT_FLOOR_+1.05%"
-                elif peak_gain_pct >= 1.80 and pnl_approx >= 1.30:
-                    target_floor_sl = round(entry * 1.0030, 6) if act == "LONG" else round(entry * 0.9970, 6)
-                    floor_label = "🛡️ PROFIT_BE_SHIELD_+0.30%"
+                if peak_gain_pct >= 1.90 and pnl_approx >= 1.45:
+                    target_floor_sl = round(entry * 1.0100, 6) if act == "LONG" else round(entry * 0.9900, 6)
+                    floor_label = "🔒 PROFIT_FLOOR_+1.00%"
+                elif peak_gain_pct >= 1.45 and pnl_approx >= 1.05:
+                    target_floor_sl = round(entry * 1.0025, 6) if act == "LONG" else round(entry * 0.9975, 6)
+                    floor_label = "🛡️ PROFIT_BE_SHIELD_+0.25%"
 
             if target_floor_sl is not None:
                 is_better_sl = (target_floor_sl > current_sl) if act == "LONG" else (target_floor_sl < current_sl)
@@ -885,8 +821,8 @@ async def run_sentinel_cycle(session: aiohttp.ClientSession):
                         with get_db_connection() as conn:
                             conn.execute("UPDATE watched_signals SET current_sl = ?, binance_sl_order_id = ?, movement_tag = ? WHERE id = ?", (current_sl, sl_order_id, tag_current, w_id))
                         log_event("INFO", "SENTINEL_DEFENSE", f"Stagnant scalp {sym} ({pnl_approx:+.2f}% after {holding_mins:.0f}m) secured at BE Stop-Loss ${current_sl:.6f}")
-                elif pnl_approx <= 0.05 or (holding_mins >= 120.0 and pnl_approx <= 0.25):
-                    # Recycle flat/red scalps at 90m, and give mildly green scalps up to 120m to develop into TP1
+                elif pnl_approx <= 0.10 or (holding_mins >= 165.0 and pnl_approx <= 0.25):
+                    # Recycle dead/red scalps at 120m (8 x 15m bars) to free slots for fresh high-probability setups
                     for oid in (sl_order_id, tp1_order_id, tp2_order_id, tp3_order_id):
                         if oid:
                             await asyncio.to_thread(cancel_binance_order, sym, oid)
