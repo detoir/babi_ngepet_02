@@ -55,9 +55,13 @@ def signal_handler(sig, frame):
     sys.exit(0)
 
 async def process_supervisor_loop():
-    """Background task that starts and monitors sentinel.py and ai_scanner.py."""
-    await asyncio.sleep(2)
-    
+    """Background task that detects outbound IP and starts/monitors sentinel.py and ai_scanner.py."""
+    await asyncio.sleep(1)
+    ip = await asyncio.to_thread(fetch_public_ip)
+    print("=" * 60, flush=True)
+    print(f"🚀 HELIPOD OUTBOUND IP (FOR BINANCE API WHITELIST): {ip}", flush=True)
+    print("=" * 60, flush=True)
+
     python_executable = sys.executable
 
     # Pre-flight environment check
@@ -102,12 +106,6 @@ async def process_supervisor_loop():
 async def lifespan(app: FastAPI):
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
-
-    # Detect Outbound IP at boot
-    ip = fetch_public_ip()
-    print("=" * 60)
-    print(f"🚀 HELIPOD OUTBOUND IP (FOR BINANCE API WHITELIST): {ip}")
-    print("=" * 60)
 
     supervisor_task = asyncio.create_task(process_supervisor_loop())
     yield
