@@ -81,13 +81,11 @@ from config_db import (
     place_binance_stop_loss,
     place_binance_take_profit,
     place_binance_tp_sl_brackets,
-    split_tp_quantities,
+    split_tp_quantities as _config_split_tp_quantities,
     fetch_live_binance_position,
     cancel_binance_order,
     emergency_binance_market_close,
     get_symbol_min_qty,
-    get_symbol_min_notional,
-    trigger_circuit_breaker,
     safe_amount_to_precision,
     format_order_quantity,
     parse_database_timestamp,
@@ -96,6 +94,35 @@ from config_db import (
 
 exchange = get_exchange_instance()
 public_exchange = get_public_exchange_instance()
+
+try:
+    from config_db import get_symbol_min_notional
+except ImportError:
+    def get_symbol_min_notional(symbol: str) -> float:
+        bridge = bridge_symbol_formats(symbol)
+        target_sym = bridge["ccxt"]
+        try:
+            market = public_exchange.market(target_sym)
+            min_cost = float(market.get("limits", {}).get("cost", {}).get("min") or 5.0)
+            return max(min_cost, 5.0)
+        except Exception:
+            return 5.0
+
+try:
+    from config_db import trigger_circuit_breaker
+except ImportError:
+    def trigger_circuit_breaker(hours=4):
+        cb_until = time.time() + (hours * 3600)
+        with get_db_connection() as conn:
+            conn.execute("INSERT OR REPLACE INTO bot_state (key, value) VALUES ('circuit_breaker_until', ?)", (str(cb_until),))
+        log_event("WARN", "CIRCUIT_BREAKER", f"Drawdown floor hit ({MAX_24H_LOSS_THRESHOLD}%). Paused for {hours} hours.")
+
+def split_tp_quantities(symbol: str, total_qty: float, ref_price: float = 0.0) -> tuple:
+    try:
+        return _config_split_tp_quantities(symbol, total_qty, ref_price=ref_price)
+    except TypeError:
+        return _config_split_tp_quantities(symbol, total_qty)
+
 ROUND_TRIP_FEE_PCT = 0.10
 ai_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com") if DEEPSEEK_API_KEY else None
 
